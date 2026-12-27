@@ -4,7 +4,7 @@ import {
   deriveHumanHandleFromLogin,
   type LocalIdentity,
 } from './identity.ts';
-import type { WsFrame, WsPromotedHostPeer } from './protocol.ts';
+import { parseRoomAttachments, type WsFrame, type WsPromotedHostPeer } from './protocol.ts';
 import { resolveMentionedAgents, type RoomRouter } from './router.ts';
 import type { TailAgentStorage } from './storage.ts';
 import type { PeerTransport } from './transport.ts';
@@ -38,6 +38,7 @@ import {
   type PeerConnectionAuth,
   type PeerId,
   type Room,
+  type RoomAttachment,
   type RoomGrantRecord,
   type RoomId,
   type RoomInviteRecord,
@@ -929,15 +930,26 @@ export class RoomEngine {
     return updatedRoom;
   }
 
-  async sendHumanMessage(roomId: RoomId, content: string): Promise<RoomMessage> {
+  async sendHumanMessage(
+    roomId: RoomId,
+    content: string,
+    options?: { readonly attachments?: readonly RoomAttachment[] },
+  ): Promise<RoomMessage> {
     const trimmed = content.trim();
-    if (!trimmed) {
+    const attachments = options?.attachments !== undefined
+      ? parseRoomAttachments(options.attachments)
+      : [];
+    if (!attachments) {
+      throw new TailAgentError('INVALID_ATTACHMENTS', 'Malformed attachments payload', 400);
+    }
+    if (!trimmed && attachments.length === 0) {
       throw new TailAgentError('EMPTY_MESSAGE', 'Message content cannot be empty', 400);
     }
     return this.sendMessage({
       roomId,
       senderKind: 'human',
       content: trimmed,
+      ...(attachments.length > 0 ? { attachments } : {}),
     });
   }
 
@@ -947,9 +959,16 @@ export class RoomEngine {
     readonly chainId: ChainId;
     readonly hop: number;
     readonly trace?: AgentExecutionTrace;
+    readonly attachments?: readonly RoomAttachment[];
   }): Promise<RoomMessage> {
     const trimmed = input.content.trim();
-    if (!trimmed) {
+    const attachments = input.attachments !== undefined
+      ? parseRoomAttachments(input.attachments)
+      : [];
+    if (!attachments) {
+      throw new TailAgentError('INVALID_ATTACHMENTS', 'Malformed attachments payload', 400);
+    }
+    if (!trimmed && attachments.length === 0) {
       throw new TailAgentError('EMPTY_MESSAGE', 'Agent reply cannot be empty', 400);
     }
     const sanitizedTrace = input.trace
@@ -962,6 +981,7 @@ export class RoomEngine {
       chainId: input.chainId,
       hop: input.hop,
       ...(sanitizedTrace !== undefined ? { trace: sanitizedTrace } : {}),
+      ...(attachments.length > 0 ? { attachments } : {}),
     });
   }
 
@@ -1699,6 +1719,7 @@ export class RoomEngine {
             ...(frame.chainId ? { chainId: frame.chainId } : {}),
             ...(frame.hop !== undefined ? { hop: frame.hop } : {}),
             ...(frame.trace !== undefined ? { trace: frame.trace } : {}),
+            ...(frame.attachments && frame.attachments.length > 0 ? { attachments: frame.attachments } : {}),
           });
           const grant = this.storage.getActiveRoomGrant(scopedRoomId, fromPeerId, 'guest');
           this.transport.sendFrameToRoomGuest(scopedRoomId, fromPeerId, {
@@ -2101,6 +2122,7 @@ export class RoomEngine {
             ...(frame.chainId ? { chainId: frame.chainId } : {}),
             ...(frame.hop !== undefined ? { hop: frame.hop } : {}),
             ...(frame.trace !== undefined ? { trace: frame.trace } : {}),
+            ...(frame.attachments && frame.attachments.length > 0 ? { attachments: frame.attachments } : {}),
           });
           this.transport.sendFrame(fromPeerId, {
             type: 'room.ack',
@@ -2170,6 +2192,7 @@ export class RoomEngine {
     readonly chainId?: ChainId;
     readonly hop?: number;
     readonly trace?: AgentExecutionTrace;
+    readonly attachments?: readonly RoomAttachment[];
   }): Promise<RoomMessage> {
     const room = this.storage.getRoom(input.roomId);
     if (!room) {
@@ -2189,6 +2212,7 @@ export class RoomEngine {
         ...(input.chainId ? { chainId: input.chainId } : {}),
         ...(input.hop !== undefined ? { hop: input.hop } : {}),
         ...(input.trace !== undefined ? { trace: input.trace } : {}),
+        ...(input.attachments && input.attachments.length > 0 ? { attachments: input.attachments } : {}),
       });
     }
 
@@ -2208,6 +2232,7 @@ export class RoomEngine {
       ...(input.chainId ? { chainId: input.chainId } : {}),
       ...(input.hop !== undefined ? { hop: input.hop } : {}),
       ...(ownerSupportsTrace && input.trace !== undefined ? { trace: input.trace } : {}),
+      ...(input.attachments && input.attachments.length > 0 ? { attachments: input.attachments } : {}),
     };
 
     const ackPromise = new Promise<RoomMessage>((resolve, reject) => {
@@ -2277,6 +2302,7 @@ export class RoomEngine {
     readonly chainId?: ChainId;
     readonly hop?: number;
     readonly trace?: AgentExecutionTrace;
+    readonly attachments?: readonly RoomAttachment[];
   }): RoomMessage {
     const { room } = this.normalizeRoom(input.room, { persist: true });
     if (room.closedAt !== null) {
@@ -2353,6 +2379,7 @@ export class RoomEngine {
       ...(input.senderKind === 'agent' && input.trace !== undefined
         ? { trace: sanitizeAgentExecutionTrace(input.trace, { forPersistence: true }) }
         : {}),
+      ...(input.attachments && input.attachments.length > 0 ? { attachments: input.attachments } : {}),
     });
 
     this.clearAgentStatusForMessage(message);

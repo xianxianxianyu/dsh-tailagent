@@ -70,6 +70,7 @@ export interface Config {
   agyBin?: string;
   brainAutoDispatch: boolean;
   gcIntervalMs: number;
+  maxAttachmentBytes?: number;
   wakeIdleTimeoutMs: number;
   wakeTimeoutMs: number;
   tailscaleBin?: string;
@@ -98,6 +99,7 @@ export const Config: Schema<Config> = Schema.object({
   agyBin: Schema.string().description('Optional explicit path to the agy CLI binary used for Brain preflight and Hand execution.'),
   brainAutoDispatch: Schema.boolean().default(true).description('Automatically dispatch confirmed tasks through the Brain scheduler and HandRunner.'),
   gcIntervalMs: Schema.number().default(DEFAULT_GC_INTERVAL_MS).description('Interval in ms for scheduled read-only Project GC safety audits (0 disables timer).'),
+  maxAttachmentBytes: Schema.number().description('Maximum size in bytes for room file attachments (defaults to 50 MiB).'),
   wakeIdleTimeoutMs: Schema.number().default(DEFAULT_WAKE_IDLE_TIMEOUT_MS).description('Inactivity watchdog timeout between agent steps/tools/chunks (ms).'),
   wakeTimeoutMs: Schema.number().default(DEFAULT_WAKE_TIMEOUT_MS).description('Hard maximum wall-clock ceiling for an in-process agent turn (ms).'),
   tailscaleBin: Schema.string().description('Optional explicit path to the tailscale CLI binary.'),
@@ -126,7 +128,7 @@ export class TailAgentService extends Service {
 
     this.node = new TailAgentNode({
       dataDir,
-      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.8.0',
+      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.8.1',
       ...(config.displayName?.trim() ? { displayName: config.displayName.trim() } : {}),
       ...(config.agentHandle?.trim() ? { agentHandle: config.agentHandle.trim() } : {}),
       peerHost: config.peerHost,
@@ -140,6 +142,7 @@ export class TailAgentService extends Service {
       ...(config.agyBin?.trim() ? { agyBin: config.agyBin.trim() } : {}),
       brainAutoDispatch: config.brainAutoDispatch !== false,
       gcIntervalMs: config.gcIntervalMs,
+      ...(config.maxAttachmentBytes !== undefined ? { maxAttachmentBytes: config.maxAttachmentBytes } : {}),
       defaultNodeSettings: {
         ...(config.defaultWorkspaceRoot?.trim() ? { defaultWorkspaceRoot: config.defaultWorkspaceRoot.trim() } : {}),
         ...(isNodePermissionPreset(config.permissionPreset) ? { permissionPreset: config.permissionPreset } : {}),

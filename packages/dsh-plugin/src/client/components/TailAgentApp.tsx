@@ -7,6 +7,7 @@ import type {
   AgentToolApprovalDecision,
   GuestAgentPolicy,
   NodeAgentSettings,
+  RoomAttachment,
   TaskPlanStepStatus,
 } from '../../shared/api.ts';
 import type { ParsedMermaidGraph, ParsedMermaidNode } from '../../shared/playbook-mermaid.ts';
@@ -191,9 +192,13 @@ export function TailAgentApp({
     store.showToast(formatTemplate(t('toast.invited'), { name: room.name }), 'success');
   }, [resolveSelectedPeerIds, store, t]);
 
-  const handleSendMessage = useCallback(async (roomId: string, content: string) => {
+  const handleSendMessage = useCallback(async (
+    roomId: string,
+    content: string,
+    attachments?: readonly RoomAttachment[],
+  ) => {
     try {
-      await store.sendMessage(roomId, content);
+      await store.sendMessage(roomId, content, attachments);
     } catch (err) {
       store.showToast(err instanceof Error ? err.message : String(err), 'error');
       throw err;

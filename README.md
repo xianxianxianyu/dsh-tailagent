@@ -24,12 +24,18 @@
   - **Pure right-side In-flight multi-card Task Board**: Dedicated task board drawer with no tab clutter — pins **`Needs you`** (`approval`, `blocked`, `ready_to_merge`, `draft`) at the top, stacks active **`In flight`** cards with live progress bars and builder self-updates (`[TAILAGENT_STATUS]` / `[TAILAGENT_PLAN_STEP]` markers with automatic tool-call heartbeat fallbacks), highlights stale working cards (`no word for a while`) without killing agents, and collapses **`Completed`** at the bottom.
   - **De-cluttered composer & flexible room chrome**: Removes the bottom `0 token` status bar and uninvited auto-floating workflow pills; keeps the collapsible left Room rail toggle and the Room header **Members** popover intact.
   - **Spacious `/` Dual-Pane Slash Canvas Palette (100% offline-capable)**: Typing `/` (at start or after whitespace) or clicking the subtle `/` trigger opens a floating dual-pane overlay (`~820px` wide) with zero network/CLI dependency (bundles all **26 fixed 6-stage Playbooks** with Mermaid flowcharts & mounted `/skill` SVG pills, **37 fixed 4-verb-slot Skills** + quiet system entry & Playbook-linked groups, and **10 Close-Calls disambiguation groups**, merged with live `PlaybookRegistry` playbooks). Supports `Tab` switching, `↑`/`↓` + `Enter` insertion (preserving pre-slash text), passive pre-slash + active post-slash **in-place Match highlighting** (never scrambling fixed spatial coordinates), subroutine jump breadcrumbs, Skill Memory Anchor cards with Close-Calls & reverse Playbook backlinks, and a 1-line command preview with direct task drafting.
+- **Composer `[ + ]` Attachments, Cross-Machine CAS File Transfer & `front-taste` Visual Polish (`v0.8.1`)**:
+  - **Composer `[ + ]` file picker, paste & drag-and-drop**: Replaces the `[ / ]` composer button with `[ + ]` multi-file upload (typing `/` still opens the dual-pane Slash Canvas Palette identically), supports `Cmd/Ctrl+V` screenshot/file paste and drag-and-drop uploads, shows a pending-attachments strip with image thumbnails, renders inline rounded image thumbnails with an Escape-dismissible lightbox modal, and shows monochrome download cards for non-images.
+  - **Zero-Base64 CAS blob store & Ed25519 signed streaming pull**: Stores content-addressed blobs under `<dataDir>/blobs/<sha256>` (`blobs.ts`, atomic SHA-256 verification, 50 MiB default cap with early `413` abort, path-traversal protection, and orphan GC), transfers only metadata over WS/SQLite (`attachments_json` idempotent migration; allows attachment-only messages), and streams bytes on demand over `:7420` (`GET /tailagent-peer/blob/:sha256?roomId=...`) with Ed25519 ±60s auth, hard room membership, LAN guest `minVisibleSeq` isolation, `nosniff`, and `inline` only for safe raster images.
+  - **Local `dsh` upload/download & `@agent` wake materialization**: Adds owner-authenticated `POST /api/tailagent.upload` (`requestBody: 'streaming'`) and `GET`/`HEAD` `/api/tailagent.blob` (`immutable` cache header), materializes attachments into `<dataDir>/room-files/<roomId>/<seq>-<safeName>` before waking `@agent` with `[Attached files saved locally]` paths, and attaches real multimodal `ImageBlock`s when the active model supports image input (`<= 10 MiB`).
+  - **`front-taste` visual restraint polish**: Flattens nested card-in-card borders across Rooms, Fleet, GC, and Settings; removes colored left vertical stripes, redundant subtitles, and decorative status pills (reserving pills for anomalies/guests/blockers); aligns 3-column room headers (`56px`) and Slash Palette dividers (`40px`), clamps the Slash Canvas cleanly inside the chat column, softens SVG node fills, keeps a single solid primary CTA per view, and makes Fleet task & merge rows whole-row clickable.
 
 ## Architecture
 
 ```text
 packages/core (@tailagent/core)       # Framework-agnostic pure TS core (bundled into dsh-tailagent)
   - identity.ts                       # Ed25519 keypair & PeerId derivation
+  - blobs.ts                          # Streaming CAS blob store, SHA-256 verification, room-file materialization & GC
   - storage.ts / workspace-store.ts   # Built-in node:sqlite (WAL) persistence (20 tables + migrations)
   - discovery/tailscale.ts            # tailscale status/whois + Linux LocalAPI
   - discovery/mdns.ts                 # Pure-JS mDNS (_tailagent._tcp.local)
@@ -48,7 +54,7 @@ packages/dsh-plugin (dsh-tailagent)   # Dual-face dsh Cordis bundle wrapper (pub
   - src/index.ts                      # Service lifecycle + DshHandRunner & wake bridge wiring
   - src/dsh-hand-adapter.ts           # In-process Cordis DshHandExecutor adapter
   - src/tools.ts / mouth-tools.ts     # TailAgent room, invite, playbook, workspace & task draft tools
-  - src/api-routes.ts                 # Owner-authenticated /api/tailagent.{rpc,events} (Web + Desktop)
+  - src/api-routes.ts                 # Owner-authenticated /api/tailagent.{rpc,events,upload,blob} (Web + Desktop)
   - src/web-ui.ts                     # Legacy /tailagent redirect + /tailagent/api/* compatibility
   - src/wake.ts                       # In-process ctx.agents wakeup bridge (MessageSource kind: 'tailagent')
   - src/shared/api.ts                 # Shared RPC contract & @mention parser (browser-safe)
@@ -66,12 +72,12 @@ packages/dsh-plugin (dsh-tailagent)   # Dual-face dsh Cordis bundle wrapper (pub
 
 ## Install
 
-No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.8.0.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
+No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.8.1.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
 
 ### `dsh web` profile (Ubuntu Linux & macOS)
 
 ```sh
-dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.0/dsh-tailagent-0.8.0.tgz
+dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.1/dsh-tailagent-0.8.1.tgz
 ```
 
 Or using the helper script:
@@ -94,7 +100,7 @@ The `dsh` CLI intentionally reserves the `desktop` profile for the Electron app 
 2. Go to **Plugins** in the left sidebar → **Add plugin**.
 3. Paste the release tarball URL (or a local `.tgz` path):
    ```text
-   https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.0/dsh-tailagent-0.8.0.tgz
+   https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.1/dsh-tailagent-0.8.1.tgz
    ```
 4. Enable **TailAgent** — it appears immediately in the left sidebar next to Plugins and Tasks.
 
@@ -105,7 +111,7 @@ git clone https://github.com/xianxianxianyu/tailagent.git
 cd tailagent
 pnpm install
 pnpm run pack:plugin
-dsh plugin --profile web add ./dist/dsh-tailagent-0.8.0.tgz
+dsh plugin --profile web add ./dist/dsh-tailagent-0.8.1.tgz
 ```
 
 ## Open the In-App Chatroom
@@ -147,6 +153,7 @@ Override defaults via environment variables or your profile's `cordis.patch.yml`
 | `TAILAGENT_AGY_BIN` | `agyBin` | auto-detected | Optional explicit path to `agy` CLI (`handCli: "dsh"` uses in-process `dsh`) |
 | `TAILAGENT_BRAIN_AUTO_DISPATCH` | `brainAutoDispatch` | `true` (`!= '0'`) | Auto-dispatch confirmed tasks through BrainScheduler |
 | `TAILAGENT_GC_INTERVAL_MS` | `gcIntervalMs` | `21600000` (6h) | Read-only Project GC audit interval in ms (`0` disables timer) |
+| `TAILAGENT_MAX_ATTACHMENT_BYTES` | `maxAttachmentBytes` | `52428800` (50 MiB) | Maximum uploaded/pulled attachment size in bytes (`413` over limit) |
 | `TAILAGENT_TAILSCALE_BIN` | `tailscaleBin` | auto-detected | Checks `tailscale` on `PATH`, then macOS Homebrew/usr-local/app paths |
 
 ## Pairing, Rooms & Single-Sided Dismatch
@@ -187,7 +194,7 @@ When `ctx.tools` is available, TailAgent registers 8 tools:
 
 ## Two-Node Verification (`mac-mini` ↔ `moyu`)
 
-1. Install `dsh-tailagent-0.8.0.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
+1. Install `dsh-tailagent-0.8.1.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
 2. Ensure TCP port `7420` (or your configured `TAILAGENT_PORT`) is reachable over Tailnet or LAN (`sudo ufw allow in on tailscale0 to any port 7420 proto tcp` if `ufw` is active on Ubuntu).
 3. Start `dsh` on both machines with distinct handles, e.g.:
    - Mac mini: `TAILAGENT_AGENT_HANDLE=mac-mini dsh web` (or launch Desktop)

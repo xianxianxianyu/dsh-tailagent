@@ -291,11 +291,16 @@ export const ChainOfThoughtCard = memo(function ChainOfThoughtCard({
             @{trace.agentHandle} {headerLabel}
           </span>
           {phase && (
-            <span className="ta-cot-header-chip ta-cot-phase-chip" data-testid="ta-cot-phase">
-              {phase}
-            </span>
+            <>
+              <span className="ta-cot-sep" aria-hidden="true">·</span>
+              <span className="ta-cot-header-meta ta-cot-phase-label" data-testid="ta-cot-phase">
+                {phase}
+              </span>
+            </>
           )}
-          <span className="ta-cot-header-chip">{stepCountLabel}</span>
+          <span className="ta-cot-sep" aria-hidden="true">·</span>
+          <span className="ta-cot-header-meta">{stepCountLabel}</span>
+          <span className="ta-cot-sep" aria-hidden="true">·</span>
           <span className="ta-cot-header-timer" data-testid="ta-cot-elapsed">
             {formatElapsedMs(totalElapsedMs)}
           </span>

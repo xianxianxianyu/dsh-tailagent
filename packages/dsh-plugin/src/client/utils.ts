@@ -331,3 +331,49 @@ export function isRoomGuestOnSelf(room: Room | null, snapshot: TailAgentStateSna
   if (room.members.some((m) => m.peerId === snapshot.self.peerId && m.isGuest)) return true;
   return Boolean(snapshot.roomGuests?.some((g) => g.roomId === room.roomId && g.role === 'host'));
 }
+
+const PREVIEWABLE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+export function isPreviewableImageMime(mimeType: string): boolean {
+  const base = mimeType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  return PREVIEWABLE_IMAGE_MIMES.has(base);
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+}
+
+export async function readImageFileDimensions(
+  file: File,
+): Promise<{ readonly width: number; readonly height: number } | undefined> {
+  if (!isPreviewableImageMime(file.type)) return undefined;
+  let objectUrl = '';
+  try {
+    objectUrl = URL.createObjectURL(file);
+    const dims = await new Promise<{ readonly width: number; readonly height: number } | undefined>((resolve) => {
+      const img = new Image();
+      const timer = window.setTimeout(() => resolve(undefined), 2000);
+      img.onload = () => {
+        window.clearTimeout(timer);
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          resolve({ width: img.naturalWidth, height: img.naturalHeight });
+        } else {
+          resolve(undefined);
+        }
+      };
+      img.onerror = () => {
+        window.clearTimeout(timer);
+        resolve(undefined);
+      };
+      img.src = objectUrl;
+    });
+    return dims;
+  } catch {
+    return undefined;
+  } finally {
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+  }
+}

@@ -1,5 +1,16 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import {
+  BlobStore,
+  buildBlobRequestAuthPayload,
+  contentDispositionFor,
+  normalizeMimeType,
+  sanitizeAttachmentFilename,
+  type PruneOrphanBlobsResult,
+} from './blobs.ts';
 import { listLocalLanIpv4s, MdnsDiscovery } from './discovery/mdns.ts';
 import { SystemTailscaleClient, TailnetDiscovery, type TailscaleClient } from './discovery/tailscale.ts';
 import {
@@ -40,6 +51,7 @@ import {
   DEFAULT_NODE_AGENT_SETTINGS,
   deriveProjectSlug,
   formatEndpoint,
+  getRoomPeerIds,
   isChallengeId,
   isInviteId,
   isKnockId,
@@ -47,10 +59,12 @@ import {
   isPeerId,
   isRecord,
   isRoomId,
+  isSha256Hex,
   isTaggedTailscaleLogin,
   isValidAgentHandle,
   noopLogger,
   normalizeTailscaleLogin,
+  parseAttachmentId,
   parseEndpoint,
   parseKnockId,
   parseLanJoinInput,
@@ -93,6 +107,7 @@ import {
   type ProjectRecord,
   type PublicNodeInfo,
   type Room,
+  type RoomAttachment,
   type RoomGrantRecord,
   type RoomId,
   type RoomInviteRecord,
@@ -134,7 +149,9 @@ export class TailAgentNode {
   private readonly logger: Logger;
   private readonly now: () => number;
   private readonly identity: LocalIdentity;
+  private readonly blobs: BlobStore;
   private readonly storage: TailAgentStorage;
+  private readonly inflightBlobPulls = new Map<string, Promise<string>>();
   private readonly pairing: PairingManager;
   private readonly transport: PeerTransport;
   private readonly router: RoomRouter;
@@ -175,6 +192,12 @@ export class TailAgentNode {
       dataDir: config.dataDir,
       ...(config.displayName ? { displayName: config.displayName } : {}),
       ...(config.agentHandle ? { agentHandle: config.agentHandle } : {}),
+      now: this.now,
+    });
+
+    this.blobs = new BlobStore({
+      dataDir: config.dataDir,
+      ...(config.maxAttachmentBytes !== undefined ? { maxAttachmentBytes: config.maxAttachmentBytes } : {}),
       now: this.now,
     });
 
@@ -551,6 +574,7 @@ export class TailAgentNode {
             host: this.getSelfInfo(),
           };
         },
+        onBlobDownload: (req, res, params) => this.handlePeerBlobDownload(req, res, params),
         onWsAuthenticated: (auth) => {
           if (auth.kind === 'room-guest') {
             if (this.storage.getActiveRoomGrant(auth.scopedRoomId, auth.peerId, 'guest')) {
@@ -740,6 +764,344 @@ export class TailAgentNode {
 
   get peerPort(): number {
     return this.transport.port;
+  }
+
+  get maxAttachmentBytes(): number {
+    return this.blobs.maxAttachmentBytes;
+  }
+
+  get dataDir(): string {
+    return this.config.dataDir;
+  }
+
+  async storeLocalAttachment(input: {
+    readonly stream?: AsyncIterable<Uint8Array>;
+    readonly data?: Uint8Array;
+    readonly name: string;
+    readonly mimeType?: string;
+    readonly width?: number;
+    readonly height?: number;
+  }): Promise<RoomAttachment> {
+    const safeName = sanitizeAttachmentFilename(input.name);
+    const mimeType = normalizeMimeType(input.mimeType, safeName);
+    const stored = input.stream
+      ? await this.blobs.putStream(input.stream)
+      : await this.blobs.putBuffer(input.data ?? new Uint8Array(0));
+    const sniffed =
+      input.width && input.width > 0 && input.height && input.height > 0
+        ? { width: Math.floor(input.width), height: Math.floor(input.height) }
+        : this.blobs.peekImageDimensions(stored.sha256, mimeType);
+    return {
+      attachmentId: parseAttachmentId(`att_${randomBytes(10).toString('base64url')}`),
+      sha256: stored.sha256,
+      name: safeName,
+      mimeType,
+      sizeBytes: stored.sizeBytes,
+      originPeerId: this.identity.peerId,
+      ...(sniffed ? { width: sniffed.width, height: sniffed.height } : {}),
+    };
+  }
+
+  hasLocalBlob(sha256: string): boolean {
+    return this.blobs.hasBlob(sha256);
+  }
+
+  getLocalBlobPath(sha256: string): string {
+    return this.blobs.getBlobPath(sha256);
+  }
+
+  findRoomAttachment(roomId: RoomId, sha256: string): { readonly attachment: RoomAttachment; readonly seq: number } | undefined {
+    return this.storage.findRoomBlobAttachment(roomId, sha256);
+  }
+
+  pruneOrphanBlobs(options?: { readonly graceMs?: number; readonly nowMs?: number }): PruneOrphanBlobsResult {
+    const referenced = this.storage.listAllReferencedBlobSha256s();
+    return this.blobs.pruneOrphanBlobs(referenced, options);
+  }
+
+  private resolvePeerBlobEndpoints(peerId: PeerId, roomId: RoomId): string[] {
+    const matched = this.storage.getPeer(peerId);
+    if (matched && !this.storage.findTombstone(matched.peerId, matched.tailscaleNodeId)) {
+      return [...matched.endpoints];
+    }
+    const hostGrant = this.storage.getActiveRoomGrant(roomId, peerId, 'host');
+    if (hostGrant) return [...hostGrant.endpoints];
+    const guestGrant = this.storage.getActiveRoomGrant(roomId, peerId, 'guest');
+    if (guestGrant) return [...guestGrant.endpoints];
+    return [];
+  }
+
+  private async pullBlobFromPeer(
+    peerId: PeerId,
+    roomId: RoomId,
+    sha256: string,
+  ): Promise<string> {
+    const endpoints = this.resolvePeerBlobEndpoints(peerId, roomId);
+    if (endpoints.length === 0) {
+      throw new TailAgentError('PEER_UNAVAILABLE', `No reachable endpoints for blob peer ${peerId}`, 503);
+    }
+    const timestampMs = String(this.now());
+    const nonce = randomBytes(16).toString('base64url');
+    const sigPayload = buildBlobRequestAuthPayload({ sha256, roomId, timestampMs, nonce });
+    const signature = this.identity.sign(sigPayload);
+
+    let lastErr: unknown;
+    for (const endpoint of endpoints) {
+      const url = `http://${endpoint}/tailagent-peer/blob/${encodeURIComponent(sha256)}?roomId=${encodeURIComponent(roomId)}`;
+      try {
+        const res = await fetch(url, {
+          method: 'GET',
+          headers: {
+            'x-tailagent-peer': this.identity.peerId,
+            'x-tailagent-ts': timestampMs,
+            'x-tailagent-nonce': nonce,
+            'x-tailagent-sig': signature,
+          },
+          signal: AbortSignal.timeout(60_000),
+        });
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          lastErr = new TailAgentError(
+            res.status === 403 ? 'FORBIDDEN' : 'BLOB_PULL_FAILED',
+            text || `Peer blob HTTP ${res.status}`,
+            res.status,
+          );
+          if (res.status === 401 || res.status === 403 || res.status === 404) {
+            throw lastErr;
+          }
+          continue;
+        }
+        if (!res.body) {
+          throw new TailAgentError('BLOB_PULL_FAILED', 'Peer blob response had no body', 502);
+        }
+        const stored = await this.blobs.putStream(
+          Readable.fromWeb(res.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>),
+          { expectedSha256: sha256 },
+        );
+        return stored.path;
+      } catch (err) {
+        if (err instanceof TailAgentError && (err.code === 'BLOB_HASH_MISMATCH' || err.code === 'ATTACHMENT_TOO_LARGE' || err.statusCode === 401 || err.statusCode === 403 || err.statusCode === 404)) {
+          throw err;
+        }
+        lastErr = err;
+      }
+    }
+    if (lastErr instanceof TailAgentError) throw lastErr;
+    throw new TailAgentError(
+      'BLOB_PULL_FAILED',
+      lastErr instanceof Error ? lastErr.message : String(lastErr ?? 'Failed to fetch blob from peer'),
+      502,
+    );
+  }
+
+  async ensureAttachmentLocal(roomId: RoomId, attachment: RoomAttachment): Promise<string> {
+    if (!isRoomId(roomId)) {
+      throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(roomId)}`, 400);
+    }
+    const existing = this.blobs.statBlob(attachment.sha256);
+    if (existing) return existing.path;
+
+    const existingPull = this.inflightBlobPulls.get(attachment.sha256);
+    if (existingPull) return existingPull;
+
+    const pullPromise = (async (): Promise<string> => {
+      const room = this.storage.getRoom(roomId);
+      const candidates: PeerId[] = [];
+      if (attachment.originPeerId !== this.identity.peerId) {
+        candidates.push(attachment.originPeerId);
+      }
+      if (room && room.ownerPeerId !== this.identity.peerId && !candidates.includes(room.ownerPeerId)) {
+        candidates.push(room.ownerPeerId);
+      }
+      if (candidates.length === 0) {
+        throw new TailAgentError('BLOB_NOT_FOUND', `Blob ${attachment.sha256} is missing locally and has no remote origin`, 404);
+      }
+
+      let lastErr: unknown;
+      for (const peerId of candidates) {
+        try {
+          return await this.pullBlobFromPeer(peerId, roomId, attachment.sha256);
+        } catch (err) {
+          if (err instanceof TailAgentError && (err.code === 'BLOB_HASH_MISMATCH' || err.code === 'ATTACHMENT_TOO_LARGE')) {
+            throw err;
+          }
+          lastErr = err;
+        }
+      }
+      if (lastErr instanceof TailAgentError) throw lastErr;
+      throw new TailAgentError(
+        'BLOB_PULL_FAILED',
+        lastErr instanceof Error ? lastErr.message : String(lastErr ?? 'Unable to pull attachment'),
+        502,
+      );
+    })().finally(() => {
+      this.inflightBlobPulls.delete(attachment.sha256);
+    });
+
+    this.inflightBlobPulls.set(attachment.sha256, pullPromise);
+    return pullPromise;
+  }
+
+  async materializeMessageAttachments(
+    roomId: RoomId,
+    message: Pick<RoomMessage, 'seq' | 'attachments'>,
+  ): Promise<{ readonly attachment: RoomAttachment; readonly localPath?: string; readonly error?: string }[]> {
+    const list = message.attachments ?? [];
+    if (list.length === 0) return [];
+    const results: { readonly attachment: RoomAttachment; readonly localPath?: string; readonly error?: string }[] = [];
+    for (const attachment of list) {
+      try {
+        await this.ensureAttachmentLocal(roomId, attachment);
+        const localPath = this.blobs.materializeToRoomFile({
+          roomId,
+          seq: message.seq,
+          attachment,
+        });
+        results.push({ attachment, localPath });
+      } catch (err) {
+        results.push({
+          attachment,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return results;
+  }
+
+  private async handlePeerBlobDownload(
+    req: IncomingMessage,
+    res: ServerResponse,
+    params: { readonly sha256: string; readonly roomId: string },
+  ): Promise<void> {
+    if (!isSha256Hex(params.sha256)) {
+      throw new TailAgentError('INVALID_SHA256', 'Invalid blob sha256 digest', 400);
+    }
+    if (!isRoomId(params.roomId)) {
+      throw new TailAgentError('INVALID_ROOM_ID', 'Valid roomId query parameter is required', 400);
+    }
+
+    const headerStr = (name: string): string => {
+      const value = req.headers[name];
+      if (typeof value === 'string') return value.trim();
+      if (Array.isArray(value) && typeof value[0] === 'string') return value[0].trim();
+      return '';
+    };
+
+    const callerPeerId = headerStr('x-tailagent-peer');
+    const tsStr = headerStr('x-tailagent-ts');
+    const nonce = headerStr('x-tailagent-nonce');
+    const signature = headerStr('x-tailagent-sig');
+
+    if (!callerPeerId || !tsStr || !nonce || !signature || nonce.length < 16 || !/^\d+$/.test(tsStr)) {
+      throw new TailAgentError('UNAUTHORIZED', 'Missing or malformed Ed25519 blob authentication headers', 401);
+    }
+    if (!isPeerId(callerPeerId)) {
+      throw new TailAgentError('UNAUTHORIZED', 'Invalid caller peer ID', 401);
+    }
+    const tsNum = Number(tsStr);
+    if (!Number.isFinite(tsNum) || Math.abs(this.now() - tsNum) > KNOCK_TIMESTAMP_WINDOW_MS) {
+      throw new TailAgentError('TIMESTAMP_OUT_OF_WINDOW', 'Blob request timestamp outside allowed ±60s window', 401);
+    }
+
+    const room = this.storage.getRoom(params.roomId);
+    if (!room) {
+      throw new TailAgentError('FORBIDDEN', 'Room access denied', 403);
+    }
+
+    const trustedPeer = this.storage.getPeer(callerPeerId);
+    const isTombstoned = trustedPeer
+      ? Boolean(this.storage.findTombstone(trustedPeer.peerId, trustedPeer.tailscaleNodeId))
+      : Boolean(this.storage.findTombstone(callerPeerId));
+    const guestGrant = this.storage.getActiveRoomGrant(params.roomId, callerPeerId, 'guest');
+    const hostGrant = this.storage.getActiveRoomGrant(params.roomId, callerPeerId, 'host');
+
+    let scope: 'trusted' | 'room-guest' | 'room-host';
+    let publicKey: string;
+    if (trustedPeer && !isTombstoned) {
+      scope = 'trusted';
+      publicKey = trustedPeer.publicKey;
+    } else if (guestGrant && !isTombstoned) {
+      scope = 'room-guest';
+      publicKey = guestGrant.publicKey;
+    } else if (hostGrant && !isTombstoned && room.ownerPeerId === callerPeerId) {
+      scope = 'room-host';
+      publicKey = hostGrant.publicKey;
+    } else {
+      throw new TailAgentError('FORBIDDEN', 'Unknown, dismatched, or unauthorized peer', 403);
+    }
+
+    const payload = buildBlobRequestAuthPayload({
+      sha256: params.sha256,
+      roomId: params.roomId,
+      timestampMs: tsStr,
+      nonce,
+    });
+    if (!verifyEd25519Signature(publicKey, payload, signature)) {
+      throw new TailAgentError('INVALID_SIGNATURE', 'Invalid Ed25519 signature for blob request', 401);
+    }
+
+    if (scope === 'room-guest') {
+      if (room.closedAt !== null || !guestGrant) {
+        throw new TailAgentError('FORBIDDEN', 'Guest access revoked or room closed', 403);
+      }
+      if (!getRoomPeerIds(room).has(callerPeerId)) {
+        throw new TailAgentError('FORBIDDEN', 'Guest is not a member of this room', 403);
+      }
+    } else if (scope === 'trusted') {
+      if (!getRoomPeerIds(room).has(callerPeerId)) {
+        throw new TailAgentError('FORBIDDEN', 'Caller is not a member of this room', 403);
+      }
+    }
+
+    const minSeq = scope === 'room-guest' && guestGrant
+      ? this.storage.getGuestMinVisibleSeq(params.roomId, guestGrant.joinedSeq, guestGrant.historyBackfill)
+      : undefined;
+    const found = this.storage.findRoomBlobAttachment(
+      params.roomId,
+      params.sha256,
+      minSeq !== undefined ? { minSeq } : undefined,
+    );
+    if (!found) {
+      throw new TailAgentError('FORBIDDEN', 'Blob is not visible in this room', 403);
+    }
+
+    let stat = this.blobs.statBlob(params.sha256);
+    if (!stat && room.ownerPeerId === this.identity.peerId && found.attachment.originPeerId !== this.identity.peerId) {
+      try {
+        await this.ensureAttachmentLocal(params.roomId, found.attachment);
+        stat = this.blobs.statBlob(params.sha256);
+      } catch {
+        stat = undefined;
+      }
+    }
+    if (!stat) {
+      throw new TailAgentError('BLOB_NOT_FOUND', 'Blob not available on this peer', 404);
+    }
+
+    const safeName = sanitizeAttachmentFilename(found.attachment.name);
+    const mimeType = normalizeMimeType(found.attachment.mimeType, safeName);
+    res.writeHead(200, {
+      'content-type': mimeType,
+      'content-length': String(stat.sizeBytes),
+      'x-content-type-options': 'nosniff',
+      'content-disposition': contentDispositionFor(mimeType, safeName, false),
+      'cache-control': 'private, max-age=31536000, immutable',
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      const readStream = createReadStream(stat.path);
+      const onClose = () => readStream.destroy();
+      res.once('close', onClose);
+      readStream.once('error', (err) => {
+        res.off('close', onClose);
+        reject(err);
+      });
+      res.once('finish', () => {
+        res.off('close', onClose);
+        resolve();
+      });
+      readStream.pipe(res);
+    });
   }
 
   getLocalEndpoints(): string[] {
@@ -2324,8 +2686,12 @@ export class TailAgentNode {
     return this.rooms.getRoomMessages(roomId, options);
   }
 
-  sendHumanMessage(roomId: RoomId, content: string): Promise<RoomMessage> {
-    return this.rooms.sendHumanMessage(roomId, content);
+  sendHumanMessage(
+    roomId: RoomId,
+    content: string,
+    options?: { readonly attachments?: readonly RoomAttachment[] },
+  ): Promise<RoomMessage> {
+    return this.rooms.sendHumanMessage(roomId, content, options);
   }
 
   postAgentReply(input: {
@@ -2334,6 +2700,7 @@ export class TailAgentNode {
     readonly chainId: ChainId;
     readonly hop: number;
     readonly trace?: AgentExecutionTrace;
+    readonly attachments?: readonly RoomAttachment[];
   }): Promise<RoomMessage> {
     return this.rooms.sendAgentMessage(input);
   }

@@ -1,6 +1,9 @@
+import { createReadStream, statSync } from 'node:fs';
+import { Readable } from 'node:stream';
 import type { Context } from '@deepseek-ai/cordis';
 import '@deepseek-ai/dsh-client-connection';
 import {
+  contentDispositionFor,
   isAgentToolApprovalDecision,
   isApprovalId,
   isAuditId,
@@ -14,10 +17,14 @@ import {
   isProjectId,
   isRecord,
   isRoomId,
+  isSha256Hex,
   isTaskId,
   isTaskMode,
   isTaskPlanStepStatus,
   isWorkspaceId,
+  normalizeMimeType,
+  parseRoomAttachments,
+  sanitizeAttachmentFilename,
   TailAgentError,
   type NodeAgentSettings,
   type PeerId,
@@ -25,8 +32,10 @@ import {
   type TaskId,
 } from '@tailagent/core';
 import {
+  TAILAGENT_BLOB_PATH,
   TAILAGENT_EVENTS_PATH,
   TAILAGENT_RPC_PATH,
+  TAILAGENT_UPLOAD_PATH,
   type TailAgentRpcAction,
   type TailAgentRpcEnvelope,
 } from './shared/api.ts';
@@ -155,10 +164,21 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
       if (!isRoomId(input.roomId)) {
         throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
       }
-      if (typeof input.content !== 'string') {
-        throw new TailAgentError('INVALID_REQUEST', 'content is required', 400);
+      const content = typeof input.content === 'string' ? input.content : '';
+      const attachments = input.attachments !== undefined
+        ? parseRoomAttachments(input.attachments)
+        : undefined;
+      if (input.attachments !== undefined && !attachments) {
+        throw new TailAgentError('INVALID_ATTACHMENTS', 'Malformed attachments array', 400);
       }
-      return node.sendHumanMessage(input.roomId, input.content);
+      if (!content.trim() && (!attachments || attachments.length === 0)) {
+        throw new TailAgentError('INVALID_REQUEST', 'content or attachments is required', 400);
+      }
+      return node.sendHumanMessage(
+        input.roomId,
+        content,
+        attachments && attachments.length > 0 ? { attachments } : undefined,
+      );
     }
 
     case 'updateProfile': {
@@ -961,6 +981,206 @@ export function mountTailAgentApiRoutes(ctx: Context, node: TailAgentNode): () =
     },
   });
 
+  const disposeUpload = ctx.connection.fetch.register({
+    path: TAILAGENT_UPLOAD_PATH,
+    methods: ['POST'],
+    requestBody: 'streaming',
+    fetch: async (request: Request): Promise<Response> => {
+      try {
+        const declaredLength = Number(request.headers.get('content-length') ?? '0');
+        if (Number.isFinite(declaredLength) && declaredLength > node.maxAttachmentBytes) {
+          throw new TailAgentError(
+            'ATTACHMENT_TOO_LARGE',
+            `Attachment exceeds maximum allowed size (${node.maxAttachmentBytes} bytes)`,
+            413,
+          );
+        }
+
+        const contentType = request.headers.get('content-type') ?? '';
+        const lowerCt = contentType.toLowerCase();
+        const parseDimHeader = (headerName: string): number | undefined => {
+          const raw = request.headers.get(headerName);
+          if (!raw) return undefined;
+          const n = Number(raw);
+          return Number.isInteger(n) && n > 0 && n <= 100_000 ? n : undefined;
+        };
+        const headerWidth = parseDimHeader('x-tailagent-width');
+        const headerHeight = parseDimHeader('x-tailagent-height');
+
+        let attachment;
+        if (lowerCt.includes('multipart/form-data')) {
+          const form = await request.formData();
+          let fileEntry: File | null = null;
+          for (const value of form.values()) {
+            if (typeof value === 'object' && value !== null && 'stream' in value && 'name' in value) {
+              fileEntry = value as File;
+              break;
+            }
+          }
+          if (!fileEntry) {
+            throw new TailAgentError('INVALID_REQUEST', 'No file part found in multipart upload', 400);
+          }
+          if (fileEntry.size > node.maxAttachmentBytes) {
+            throw new TailAgentError(
+              'ATTACHMENT_TOO_LARGE',
+              `Attachment exceeds maximum allowed size (${node.maxAttachmentBytes} bytes)`,
+              413,
+            );
+          }
+          const webStream = fileEntry.stream() as unknown as import('node:stream/web').ReadableStream<Uint8Array>;
+          attachment = await node.storeLocalAttachment({
+            stream: Readable.fromWeb(webStream),
+            name: sanitizeAttachmentFilename(fileEntry.name || 'file'),
+            ...(fileEntry.type ? { mimeType: fileEntry.type } : {}),
+            ...(headerWidth !== undefined ? { width: headerWidth } : {}),
+            ...(headerHeight !== undefined ? { height: headerHeight } : {}),
+          });
+        } else {
+          const rawFilename = request.headers.get('x-tailagent-filename') ?? 'file';
+          let decodedName = rawFilename;
+          try {
+            decodedName = decodeURIComponent(rawFilename);
+          } catch {
+            decodedName = rawFilename;
+          }
+          if (!request.body) {
+            throw new TailAgentError('INVALID_REQUEST', 'Upload body is empty', 400);
+          }
+          const webStream = request.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>;
+          attachment = await node.storeLocalAttachment({
+            stream: Readable.fromWeb(webStream),
+            name: sanitizeAttachmentFilename(decodedName),
+            ...(contentType ? { mimeType: contentType } : {}),
+            ...(headerWidth !== undefined ? { width: headerWidth } : {}),
+            ...(headerHeight !== undefined ? { height: headerHeight } : {}),
+          });
+        }
+
+        return new Response(JSON.stringify({ ok: true, attachment }), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          },
+        });
+      } catch (err) {
+        if (err instanceof TailAgentError) {
+          return new Response(
+            JSON.stringify({ ok: false, error: { code: err.code, message: err.message } }),
+            {
+              status: err.statusCode,
+              headers: {
+                'content-type': 'application/json; charset=utf-8',
+                'cache-control': 'no-store',
+              },
+            },
+          );
+        }
+        ctx.logger.warn('TailAgent upload error', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return new Response(
+          JSON.stringify({ ok: false, error: { code: 'UPLOAD_FAILED', message: 'Attachment upload failed' } }),
+          {
+            status: 500,
+            headers: {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+            },
+          },
+        );
+      }
+    },
+  });
+
+  const disposeBlob = ctx.connection.fetch.register({
+    path: TAILAGENT_BLOB_PATH,
+    methods: ['GET', 'HEAD'],
+    requestBody: 'buffered',
+    fetch: async (request: Request): Promise<Response> => {
+      try {
+        const url = new URL(request.url);
+        const roomId = url.searchParams.get('roomId') ?? '';
+        const sha256 = url.searchParams.get('sha256') ?? '';
+        const nameParam = url.searchParams.get('name') ?? '';
+        const downloadParam = url.searchParams.get('download') ?? '';
+        const forceDownload = downloadParam === '1' || downloadParam === 'true';
+
+        if (!isRoomId(roomId)) {
+          throw new TailAgentError('INVALID_ROOM_ID', 'Valid roomId query parameter is required', 400);
+        }
+        if (!isSha256Hex(sha256)) {
+          throw new TailAgentError('INVALID_SHA256', 'Valid sha256 query parameter is required', 400);
+        }
+        const room = node.listRooms().find((r) => r.roomId === roomId);
+        if (!room) {
+          throw new TailAgentError('ROOM_NOT_FOUND', 'Room not found', 404);
+        }
+
+        const found = node.findRoomAttachment(roomId, sha256);
+        let blobPath: string;
+        let resolvedName: string;
+        let resolvedMime: string;
+        if (found) {
+          blobPath = await node.ensureAttachmentLocal(roomId, found.attachment);
+          resolvedName = sanitizeAttachmentFilename(nameParam || found.attachment.name);
+          resolvedMime = normalizeMimeType(found.attachment.mimeType, resolvedName);
+        } else if (node.hasLocalBlob(sha256)) {
+          blobPath = node.getLocalBlobPath(sha256);
+          resolvedName = sanitizeAttachmentFilename(nameParam || 'file');
+          resolvedMime = normalizeMimeType(undefined, resolvedName);
+        } else {
+          throw new TailAgentError('BLOB_NOT_FOUND', 'Attachment not found in room', 404);
+        }
+
+        const st = statSync(blobPath);
+        const headers = new Headers({
+          'content-type': resolvedMime,
+          'content-length': String(st.size),
+          'cache-control': 'private, max-age=31536000, immutable',
+          'x-content-type-options': 'nosniff',
+          'content-disposition': contentDispositionFor(resolvedMime, resolvedName, forceDownload),
+        });
+
+        if (request.method === 'HEAD') {
+          return new Response(null, { status: 200, headers });
+        }
+        const readStream = createReadStream(blobPath);
+        const onAbort = () => readStream.destroy();
+        request.signal.addEventListener('abort', onAbort, { once: true });
+        readStream.once('close', () => request.signal.removeEventListener('abort', onAbort));
+        const body = Readable.toWeb(readStream) as unknown as ReadableStream<Uint8Array>;
+        return new Response(body, { status: 200, headers });
+      } catch (err) {
+        if (err instanceof TailAgentError) {
+          return new Response(
+            JSON.stringify({ ok: false, error: { code: err.code, message: err.message } }),
+            {
+              status: err.statusCode,
+              headers: {
+                'content-type': 'application/json; charset=utf-8',
+                'cache-control': 'no-store',
+              },
+            },
+          );
+        }
+        ctx.logger.warn('TailAgent blob download error', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return new Response(
+          JSON.stringify({ ok: false, error: { code: 'BLOB_ERROR', message: 'Failed to serve attachment' } }),
+          {
+            status: 500,
+            headers: {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+            },
+          },
+        );
+      }
+    },
+  });
+
   return () => {
     for (const close of [...activeStreams]) {
       close();
@@ -968,5 +1188,7 @@ export function mountTailAgentApiRoutes(ctx: Context, node: TailAgentNode): () =
     activeStreams.clear();
     void disposeRpc();
     void disposeEvents();
+    void disposeUpload();
+    void disposeBlob();
   };
 }

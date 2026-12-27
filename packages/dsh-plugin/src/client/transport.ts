@@ -1,6 +1,9 @@
 import {
+  TAILAGENT_BLOB_ROUTE,
   TAILAGENT_EVENTS_ROUTE,
   TAILAGENT_RPC_ROUTE,
+  TAILAGENT_UPLOAD_ROUTE,
+  type RoomAttachment,
   type TailAgentEvent,
   type TailAgentRpcAction,
   type TailAgentRpcEnvelope,
@@ -25,6 +28,60 @@ export class TailAgentClientError extends Error {
 
 function resolveApiUrl(relativeRoute: string): URL {
   return new URL(relativeRoute, document.baseURI);
+}
+
+export function buildAttachmentBlobUrl(params: {
+  readonly roomId: string;
+  readonly sha256: string;
+  readonly name?: string;
+  readonly download?: boolean;
+}): string {
+  const url = resolveApiUrl(TAILAGENT_BLOB_ROUTE);
+  url.searchParams.set('roomId', params.roomId);
+  url.searchParams.set('sha256', params.sha256);
+  if (params.name) url.searchParams.set('name', params.name);
+  if (params.download) url.searchParams.set('download', '1');
+  return url.toString();
+}
+
+export async function uploadAttachment(
+  file: File,
+  options?: {
+    readonly width?: number;
+    readonly height?: number;
+    readonly signal?: AbortSignal;
+  },
+): Promise<RoomAttachment> {
+  const headers: Record<string, string> = {
+    'content-type': file.type || 'application/octet-stream',
+    'x-tailagent-filename': encodeURIComponent(file.name || 'file'),
+  };
+  if (options?.width && options.width > 0) {
+    headers['x-tailagent-width'] = String(Math.floor(options.width));
+  }
+  if (options?.height && options.height > 0) {
+    headers['x-tailagent-height'] = String(Math.floor(options.height));
+  }
+
+  const response = await fetch(resolveApiUrl(TAILAGENT_UPLOAD_ROUTE), {
+    method: 'POST',
+    headers,
+    body: file,
+    ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+  });
+
+  let parsed: { ok: true; attachment: RoomAttachment } | { ok: false; error: { code: string; message: string } };
+  try {
+    parsed = (await response.json()) as { ok: true; attachment: RoomAttachment } | { ok: false; error: { code: string; message: string } };
+  } catch {
+    throw new TailAgentClientError('UPLOAD_FAILED', `HTTP ${response.status}`, response.status);
+  }
+  if (!response.ok || !parsed.ok) {
+    const code = !parsed.ok ? parsed.error.code : 'UPLOAD_FAILED';
+    const message = !parsed.ok ? parsed.error.message : `Upload failed (HTTP ${response.status})`;
+    throw new TailAgentClientError(code, message, response.status);
+  }
+  return parsed.attachment;
 }
 
 export async function rpcCall<A extends TailAgentRpcAction>(

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -62,7 +62,26 @@ function readJsonLines(path) {
     .map((line) => JSON.parse(line));
 }
 
-function prepareProfile(dshHome, profileName, patchPath) {
+const pluginSrcDir = resolve(rootDir, 'packages/dsh-plugin');
+const useUnpackedPlugin = process.env.TAILAGENT_E2E_UNPACKED === '1';
+
+function stageUnpackedPlugin(sandboxDir) {
+  const stagedDir = join(sandboxDir, 'staged-dsh-tailagent');
+  mkdirSync(stagedDir, { recursive: true });
+  for (const rel of ['lib', 'cordis.patch.yml', 'locale', 'icon.svg']) {
+    cpSync(join(pluginSrcDir, rel), join(stagedDir, rel), { recursive: true });
+  }
+  const wsReal = realpathSync(join(pluginSrcDir, 'node_modules/ws'));
+  mkdirSync(join(stagedDir, 'node_modules'), { recursive: true });
+  cpSync(wsReal, join(stagedDir, 'node_modules/ws'), { recursive: true });
+  const pkg = JSON.parse(readFileSync(join(pluginSrcDir, 'package.json'), 'utf8'));
+  delete pkg.devDependencies;
+  delete pkg.scripts;
+  writeFileSync(join(stagedDir, 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
+  return stagedDir;
+}
+
+function prepareProfile(dshHome, profileName, patchPath, pluginInstallTarget = tgzPath) {
   const profileDir = join(dshHome, 'profiles', profileName);
   mkdirSync(profileDir, { recursive: true });
   writeFileSync(
@@ -88,7 +107,7 @@ function prepareProfile(dshHome, profileName, patchPath) {
   );
   writeFileSync(join(profileDir, 'cordis.patch.yml'), '[]\n');
 
-  execFileSync('dsh', ['plugin', '--profile', profileName, 'add', tgzPath], {
+  execFileSync('dsh', ['plugin', '--profile', profileName, 'add', pluginInstallTarget], {
     env: { ...process.env, DSH_HOME: dshHome },
     stdio: 'pipe',
   });
@@ -237,9 +256,12 @@ function extractBootGraph(html) {
 }
 
 test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match, H2H=0 tokens, cross-node @agent wake, invite, dismatch, desktop profile check, clean teardown', async () => {
-  assert.ok(existsSync(tgzPath), `Expected packed tarball at ${tgzPath}`);
+  if (!useUnpackedPlugin) {
+    assert.ok(existsSync(tgzPath), `Expected packed tarball at ${tgzPath}`);
+  }
 
   const sandbox = mkdtempSync(join(tmpdir(), 'tailagent-e2e-'));
+  const pluginInstallTarget = useUnpackedPlugin ? stageUnpackedPlugin(sandbox) : tgzPath;
   const homeA = join(sandbox, 'home-a');
   const homeB = join(sandbox, 'home-b');
   const homeDesktopCheck = join(sandbox, 'home-desktop-check');
@@ -259,13 +281,13 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
   let sseAbort = null;
 
   try {
-    prepareProfile(homeA, 'tailagent-e2e-a', patchA);
-    prepareProfile(homeB, 'tailagent-e2e-b', patchB);
+    prepareProfile(homeA, 'tailagent-e2e-a', patchA, pluginInstallTarget);
+    prepareProfile(homeB, 'tailagent-e2e-b', patchB, pluginInstallTarget);
 
     // Verify dsh CLI refuses direct desktop-profile mutation (managed exclusively by Electron app Plugins UI).
     let desktopCliError = '';
     try {
-      execFileSync('dsh', ['plugin', '--profile', 'desktop', 'add', tgzPath], {
+      execFileSync('dsh', ['plugin', '--profile', 'desktop', 'add', pluginInstallTarget], {
         env: { ...process.env, DSH_HOME: homeDesktopCheck },
         stdio: 'pipe',
       });
@@ -1139,6 +1161,106 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
     assert.equal(existsSync(wtDirtyPath), true);
     const preservedRef = execFileSync('git', ['-C', e2eRepo, 'rev-parse', 'refs/heads/feat/e2e-merge'], { encoding: 'utf8' }).trim();
     assert.ok(preservedRef.length >= 7);
+
+    // 9e. v0.8.1 E2E: cross-node PNG + text file upload -> WS metadata sync (zero Base64) -> remote /api/tailagent.blob pull -> @agent wake materialization!
+    const samplePng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+      'base64',
+    );
+    const sampleTxt = Buffer.from('TailAgent v0.8.1 cross-node CAS transfer check\n', 'utf8');
+
+    const upPngRes = await nodeA.fetchRaw('/api/tailagent.upload', {
+      method: 'POST',
+      headers: {
+        'content-type': 'image/png',
+        'x-tailagent-filename': encodeURIComponent('e2e-preview.png'),
+      },
+      body: samplePng,
+    });
+    assert.equal(upPngRes.status, 200, `upload PNG failed: ${upPngRes.status}`);
+    const upPngJson = await upPngRes.json();
+    assert.equal(upPngJson.ok, true);
+    const pngAtt = upPngJson.attachment;
+    assert.equal(pngAtt.width, 1);
+    assert.equal(pngAtt.height, 1);
+
+    const upTxtRes = await nodeA.fetchRaw('/api/tailagent.upload', {
+      method: 'POST',
+      headers: {
+        'content-type': 'text/plain; charset=utf-8',
+        'x-tailagent-filename': encodeURIComponent('e2e-notes.txt'),
+      },
+      body: sampleTxt,
+    });
+    assert.equal(upTxtRes.status, 200, `upload TXT failed: ${upTxtRes.status}`);
+    const upTxtJson = await upTxtRes.json();
+    assert.equal(upTxtJson.ok, true);
+    const txtAtt = upTxtJson.attachment;
+
+    // Attachment-only message (empty content) allowed and syncs metadata without Base64.
+    const emptyTextMsgRes = await nodeA.rpc('sendMessage', {
+      roomId: m3RoomId,
+      content: '',
+      attachments: [pngAtt],
+    });
+    assert.equal(emptyTextMsgRes.status, 200, 'attachment-only sendMessage must succeed');
+
+    // Trigger @node-b materialization with both attachments.
+    const wakeMsgRes = await nodeA.rpc('sendMessage', {
+      roomId: m3RoomId,
+      content: '@node-b attachment-materialize-test',
+      attachments: [pngAtt, txtAtt],
+    });
+    assert.equal(wakeMsgRes.status, 200);
+    const wakeSeq = wakeMsgRes.json.data.seq;
+
+    await waitFor(async () => {
+      const msgsB = await nodeB.rpc('roomMessages', { roomId: m3RoomId });
+      return msgsB.json.data.some((m) => m.seq === wakeSeq && m.attachments?.length === 2);
+    }, 'v0.8.1 attachment metadata synced to nodeB', 8000);
+
+    // Confirm zero Base64 payload in both nodes SQLite databases.
+    for (const dbFile of [join(dataA, 'tailagent.sqlite'), join(dataB, 'tailagent.sqlite')]) {
+      const db = new DatabaseSync(dbFile);
+      const rows = db.prepare('SELECT attachments_json FROM messages WHERE attachments_json IS NOT NULL').all();
+      db.close();
+      assert.ok(rows.length >= 2);
+      for (const r of rows) {
+        assert.equal(r.attachments_json.includes('iVBORw0KGgo'), false, 'Base64 must never be stored in SQLite');
+      }
+    }
+
+    // Pull PNG and TXT through Node B's /api/tailagent.blob (remote Ed25519 signed pull from Node A).
+    const blobPngRes = await nodeB.fetchRaw(
+      `/api/tailagent.blob?roomId=${encodeURIComponent(m3RoomId)}&sha256=${pngAtt.sha256}&name=${encodeURIComponent(pngAtt.name)}`,
+    );
+    assert.equal(blobPngRes.status, 200);
+    assert.equal(blobPngRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(blobPngRes.headers.get('cache-control') ?? '', /immutable/);
+    assert.match(blobPngRes.headers.get('content-disposition') ?? '', /^inline;/);
+    assert.deepEqual(Buffer.from(await blobPngRes.arrayBuffer()), samplePng);
+
+    const blobTxtRes = await nodeB.fetchRaw(
+      `/api/tailagent.blob?roomId=${encodeURIComponent(m3RoomId)}&sha256=${txtAtt.sha256}&name=${encodeURIComponent(txtAtt.name)}&download=1`,
+    );
+    assert.equal(blobTxtRes.status, 200);
+    assert.equal(blobTxtRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(blobTxtRes.headers.get('content-disposition') ?? '', /^attachment;/);
+    assert.deepEqual(Buffer.from(await blobTxtRes.arrayBuffer()), sampleTxt);
+
+    // Verify @node-b woke up with materialized local paths under <dataB>/room-files/<m3RoomId>/.
+    await waitFor(() => {
+      const entries = readJsonLines(mockLogB);
+      return entries.some((e) => e.kind === 'attachment-materialize-test');
+    }, 'nodeB @agent woke with materialized attachments', 12_000);
+    const matEntry = readJsonLines(mockLogB).find((e) => e.kind === 'attachment-materialize-test');
+    assert.ok(matEntry.fullPrompt.includes('[Attached files saved locally]'));
+    const matPngPath = join(dataB, 'room-files', m3RoomId, `${wakeSeq}-e2e-preview.png`);
+    const matTxtPath = join(dataB, 'room-files', m3RoomId, `${wakeSeq}-e2e-notes.txt`);
+    assert.ok(matEntry.fullPrompt.includes(matPngPath), `Expected PNG path in wake prompt: ${matEntry.fullPrompt}`);
+    assert.ok(matEntry.fullPrompt.includes(matTxtPath), `Expected TXT path in wake prompt: ${matEntry.fullPrompt}`);
+    assert.deepEqual(readFileSync(matPngPath), samplePng);
+    assert.deepEqual(readFileSync(matTxtPath), sampleTxt);
 
     sseAbort.abort();
     await sseLoop;

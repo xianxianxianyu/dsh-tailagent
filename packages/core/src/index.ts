@@ -1,5 +1,6 @@
 export * from './types.ts';
 export * from './identity.ts';
+export * from './blobs.ts';
 export * from './storage.ts';
 export * from './protocol.ts';
 export * from './pairing.ts';

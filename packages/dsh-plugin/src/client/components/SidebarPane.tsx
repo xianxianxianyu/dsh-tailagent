@@ -192,10 +192,9 @@ export function SidebarPane({
                     <span className="ta-ws-sidebar-text">
                       <span className="ta-ws-sidebar-name">{binding.projectName}</span>
                       <span className="ta-ws-sidebar-meta">
-                        <Tag tone={binding.workspace.kind === 'main' ? 'info' : 'warning'}>
-                          {binding.workspace.kind}
-                        </Tag>
-                        <span className="ta-mono-muted">{binding.workspace.branch ?? 'detached'}</span>
+                        <span className="ta-mono-muted">
+                          {binding.workspace.kind} · {binding.workspace.branch ?? 'detached'}
+                        </span>
                         {binding.workspace.isDirty && (
                           <span className="ta-ws-dirty-dot" title={formatTemplate(t('sidebar.wsDirty'), { count: binding.workspace.dirtyCount })} />
                         )}

@@ -99,9 +99,11 @@ export function GcAuditCard({
       <div className="ta-gc-head">
         <div className="ta-gc-title-wrap">
           <strong>{formatTemplate(t('fleet.gcCardTitle'), { project: projectName })}</strong>
-          <Tag tone={isPending ? 'warning' : 'success'}>
-            {isPending ? `${safePaths.length} ${t('fleet.gcSafe')}` : t('fleet.gcNoPending')}
-          </Tag>
+          {isPending ? (
+            <Tag tone="warning">{safePaths.length} {t('fleet.gcSafe')}</Tag>
+          ) : (
+            <span className="ta-mono-muted">{t('fleet.gcNoPending')}</span>
+          )}
         </div>
         <div className="ta-chip-row">
           <Button
@@ -171,7 +173,13 @@ export function GcAuditCard({
                 </div>
                 <div className="ta-gc-row-main">
                   <div className="ta-gc-row-top">
-                    <Tag tone={tagTone}>{tagLabel}</Tag>
+                    {item.bucket === 'needs_review' && !item.removed ? (
+                      <Tag tone={tagTone}>{tagLabel}</Tag>
+                    ) : (
+                      <span className={`ta-gc-inline-label ta-gc-label-${item.removed ? 'removed' : item.bucket}`}>
+                        {tagLabel}
+                      </span>
+                    )}
                     <strong className="ta-mono-strong">{item.branch ?? 'detached'}</strong>
                     {item.headSha && <span className="ta-mono-muted">{item.headSha.slice(0, 7)}</span>}
                     {item.reasons.length > 0 && (
@@ -191,7 +199,7 @@ export function GcAuditCard({
       {isPending && safePaths.length > 0 && (
         <div className="ta-gc-footer">
           <Button
-            variant="primary"
+            variant="outline"
             size="sm"
             data-testid={`ta-gc-confirm-${audit.auditId}`}
             icon={<IconTrashOutlineRegular size={12} />}

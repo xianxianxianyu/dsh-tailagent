@@ -13,7 +13,6 @@ import {
   Button,
   IconChevronLeftOutlineRegular,
   MarkdownText,
-  Tag,
   type MarkdownLabels,
 } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import type { PlaybookDetail } from '../../shared/api.ts';
@@ -196,16 +195,20 @@ export const SlashCommandPalette = forwardRef<SlashPaletteHandle, SlashCommandPa
       });
     }, []);
 
-    // Measure floating position relative to composer card so right task board stays unobstructed.
+    // Measure floating position relative to composer card and clamp inside the TailAgent center pane so neither dsh sidebar nor right task board gets covered.
     const updatePosition = useCallback(() => {
       const anchor = anchorRef.current;
       const vw = window.innerWidth;
       const vh = window.innerHeight;
       const pad = 16;
-      const width = Math.min(820, Math.max(300, vw - pad * 2));
+      const containerRect = containerRef.current?.getBoundingClientRect() ?? null;
+      const minLeft = containerRect ? Math.max(pad, Math.round(containerRect.left) + 12) : pad;
+      const maxRight = containerRect ? Math.min(vw - pad, Math.round(containerRect.right) - 12) : vw - pad;
+      const availWidth = Math.max(300, maxRight - minLeft);
+      const width = Math.min(820, availWidth);
       if (!anchor) {
         setRect({
-          left: Math.max(pad, Math.round((vw - width) / 2)),
+          left: minLeft + Math.max(0, Math.round((availWidth - width) / 2)),
           bottom: 76,
           width,
           height: Math.min(500, Math.max(300, vh - 140)),
@@ -213,11 +216,10 @@ export const SlashCommandPalette = forwardRef<SlashPaletteHandle, SlashCommandPa
         return;
       }
       const r = anchor.getBoundingClientRect();
-      let left = r.left;
-      if (left + width > r.right) {
-        left = Math.max(pad, r.right - width);
+      let left = Math.max(minLeft, Math.round(r.left));
+      if (left + width > maxRight) {
+        left = Math.max(minLeft, maxRight - width);
       }
-      left = Math.max(pad, Math.min(left, vw - width - pad));
       const bottom = Math.max(16, vh - r.top + 8);
       const height = Math.min(500, Math.max(300, r.top - 56));
       setRect({
@@ -226,7 +228,7 @@ export const SlashCommandPalette = forwardRef<SlashPaletteHandle, SlashCommandPa
         width: Math.round(width),
         height: Math.round(height),
       });
-    }, [anchorRef]);
+    }, [anchorRef, containerRef]);
 
     useLayoutEffect(() => {
       if (!open) return;
@@ -784,9 +786,9 @@ export const SlashCommandPalette = forwardRef<SlashPaletteHandle, SlashCommandPa
                       {locale === 'en' ? activePlaybook.titleEn : activePlaybook.titleZh}
                     </strong>
                     <span className="ta-slash-right-slug">{activePlaybook.slug}</span>
-                    <Tag tone={isReadOnly(activePlaybook) ? 'info' : 'warning'}>
+                    <span className="ta-slash-mode-badge">
                       {isReadOnly(activePlaybook) ? t('pb.badgeReadOnly') : t('pb.badgeWrite')}
-                    </Tag>
+                    </span>
                   </div>
 
                   <div className="ta-slash-right-controls">
@@ -882,9 +884,9 @@ export const SlashCommandPalette = forwardRef<SlashPaletteHandle, SlashCommandPa
                         {locale === 'en' ? activeSkill.titleEn : activeSkill.titleZh}
                       </strong>
                       {activeSkillSlotDef && (
-                        <Tag tone="neutral">
+                        <span className="ta-slash-mode-badge">
                           {locale === 'en' ? activeSkillSlotDef.titleEn : activeSkillSlotDef.titleZh}
-                        </Tag>
+                        </span>
                       )}
                       {activeSkill.playbookLink && (
                         <button

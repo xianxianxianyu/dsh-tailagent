@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import type { Context } from '@deepseek-ai/cordis';
 import { installModelSelection, type AgentHandle, type AgentSetup } from '@deepseek-ai/dsh-agent';
 import '@deepseek-ai/dsh-agent-default-model';
@@ -9,6 +10,7 @@ import type {} from '@deepseek-ai/dsh-tools';
 import {
   isRecord,
   parseApprovalId,
+  SAFE_INLINE_IMAGE_MIME_TYPES,
   sanitizeAgentExecutionTrace,
   type AgentExecutionTrace,
   type AgentToolApprovalDecision,
@@ -17,6 +19,7 @@ import {
   type AgentWakeRequest,
   type ApprovalId,
   type MemberId,
+  type RoomAttachment,
   type RoomId,
   type TailAgentNode,
 } from '@tailagent/core';
@@ -238,6 +241,21 @@ interface ActiveTurnControl {
   readonly onApprovalRequested: (req: ApprovalRequestLike) => Promise<ApprovalOutcome>;
 }
 
+export interface MaterializedWakeAttachment {
+  readonly seq: number;
+  readonly attachment: RoomAttachment;
+  readonly localPath?: string;
+  readonly error?: string;
+}
+
+const MAX_MULTIMODAL_IMAGE_BYTES = 10 * 1024 * 1024;
+
+function formatAttachmentBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function formatWakePrompt(
   request: AgentWakeRequest,
   context?: {
@@ -248,6 +266,7 @@ export function formatWakePrompt(
       readonly branch: string | null;
       readonly isDefault: boolean;
     }[];
+    readonly materializedAttachments?: readonly MaterializedWakeAttachment[];
   },
 ): string {
   const selfHandle = request.targetAgent.handle;
@@ -258,7 +277,10 @@ export function formatWakePrompt(
 
   const lines = request.deltaMessages.map((msg) => {
     const tag = msg.senderKind === 'system' ? 'system' : `${msg.senderKind} @${msg.senderHandle}`;
-    return `[seq=${msg.seq} hop=${msg.hop}/${msg.maxHops}] ${tag}: ${msg.content}`;
+    const attSuffix = msg.attachments && msg.attachments.length > 0
+      ? ` [attachments: ${msg.attachments.map((a) => a.name).join(', ')}]`
+      : '';
+    return `[seq=${msg.seq} hop=${msg.hop}/${msg.maxHops}] ${tag}: ${msg.content}${attSuffix}`;
   });
 
   const wsLines: string[] = [];
@@ -271,6 +293,20 @@ export function formatWakePrompt(
     }
   }
 
+  const attachmentLines: string[] = [];
+  if (context?.materializedAttachments && context.materializedAttachments.length > 0) {
+    attachmentLines.push('', '[Attached files saved locally]');
+    for (const item of context.materializedAttachments) {
+      const a = item.attachment;
+      const sizeStr = formatAttachmentBytes(a.sizeBytes);
+      if (item.localPath) {
+        attachmentLines.push(`- [seq=${item.seq}] ${a.name} (${a.mimeType}, ${sizeStr}) -> ${item.localPath}`);
+      } else {
+        attachmentLines.push(`- [seq=${item.seq}] ${a.name} (${a.mimeType}, ${sizeStr}) -> unavailable (${item.error ?? 'download failed'})`);
+      }
+    }
+  }
+
   return [
     `[TailAgent Room: ${request.room.name} | id=${request.room.roomId} | hop=${request.hop}/${request.maxHops}]`,
     `You are @${selfHandle} (Agent).`,
@@ -278,6 +314,7 @@ export function formatWakePrompt(
     ...wsLines,
     'Unread delta messages since your last turn:',
     ...lines,
+    ...attachmentLines,
     '',
     'Instructions:',
     `- Reply directly with your final assistant message text — TailAgent automatically posts your final reply to the room as @${selfHandle} (Agent).`,
@@ -628,10 +665,94 @@ export class DshAgentWakeBridge {
       } catch {
         boundWorkspaces = undefined;
       }
+      const materializedAttachments: MaterializedWakeAttachment[] = [];
+      if (typeof this.node.materializeMessageAttachments === 'function') {
+        const messagesWithAttachments = new Map<string, typeof request.triggerMessage>();
+        for (const msg of request.deltaMessages) {
+          if (msg.attachments && msg.attachments.length > 0) {
+            messagesWithAttachments.set(msg.messageId, msg);
+          }
+        }
+        if (request.triggerMessage.attachments && request.triggerMessage.attachments.length > 0) {
+          messagesWithAttachments.set(request.triggerMessage.messageId, request.triggerMessage);
+        }
+        for (const msg of messagesWithAttachments.values()) {
+          const results = await this.node.materializeMessageAttachments(roomId, msg);
+          for (const res of results) {
+            materializedAttachments.push({
+              seq: msg.seq,
+              attachment: res.attachment,
+              ...(res.localPath ? { localPath: res.localPath } : {}),
+              ...(res.error ? { error: res.error } : {}),
+            });
+          }
+        }
+      }
+
       const promptText = formatWakePrompt(
         request,
-        boundWorkspaces ? { boundWorkspaces } : undefined,
+        boundWorkspaces || materializedAttachments.length > 0
+          ? {
+              ...(boundWorkspaces ? { boundWorkspaces } : {}),
+              ...(materializedAttachments.length > 0 ? { materializedAttachments } : {}),
+            }
+          : undefined,
       );
+
+      const imageBlocks: { type: 'image'; attachment: unknown }[] = [];
+      if (materializedAttachments.length > 0) {
+        try {
+          const modelApi = handle.agent?.model as
+            | { readonly current?: () => { readonly provider?: string; readonly model?: string } | undefined }
+            | undefined;
+          const activeSel = modelApi?.current?.() ?? await this.resolveMouthModelSelection();
+          const llm = this.ctx.get('llm') as
+            | {
+                resolveModelInfo?: (
+                  provider: string,
+                  model: string,
+                ) => Promise<{ readonly inputModalities?: readonly string[] } | undefined>;
+              }
+            | undefined;
+          const attachmentsSvc = this.ctx.get('attachments') as
+            | {
+                saveImage?: (input: {
+                  readonly data: Uint8Array;
+                  readonly mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+                  readonly name?: string;
+                }) => Promise<unknown>;
+              }
+            | undefined;
+          if (
+            activeSel?.provider &&
+            activeSel?.model &&
+            typeof llm?.resolveModelInfo === 'function' &&
+            typeof attachmentsSvc?.saveImage === 'function'
+          ) {
+            const resolvedModel = await llm.resolveModelInfo(activeSel.provider, activeSel.model);
+            if (resolvedModel?.inputModalities?.includes('image')) {
+              for (const item of materializedAttachments) {
+                const baseMime = item.attachment.mimeType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+                if (!item.localPath || !SAFE_INLINE_IMAGE_MIME_TYPES.has(baseMime)) continue;
+                if (item.attachment.sizeBytes > MAX_MULTIMODAL_IMAGE_BYTES) continue;
+                try {
+                  const data = new Uint8Array(await readFile(item.localPath));
+                  const imageRef = await attachmentsSvc.saveImage({
+                    data,
+                    mediaType: baseMime as 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif',
+                    name: item.attachment.name,
+                  });
+                  imageBlocks.push({ type: 'image', attachment: imageRef });
+                } catch {
+                  // Gracefully keep text local-path fallback when image normalization fails.
+                }
+              }
+            }
+          }
+        } catch {
+          // Gracefully keep text local-path fallback for text-only or mock models.
+        }
+      }
 
       // Ensure any prior cancelled turn has finished draining before binding our listener.
       if (agent.status === 'running' && typeof agent.whenIdle === 'function') {
@@ -1035,9 +1156,12 @@ export class DshAgentWakeBridge {
         request.signal.addEventListener('abort', onAbort, { once: true });
 
         try {
+          const contentBlocks = imageBlocks.length > 0
+            ? [{ type: 'text' as const, text: promptText }, ...(imageBlocks as unknown as import('@deepseek-ai/dsh-llm').ImageBlock[])]
+            : [{ type: 'text' as const, text: promptText }];
           agent.followup(
             createUserMessage({
-              content: [{ type: 'text', text: promptText }],
+              content: contentBlocks,
               source: {
                 kind: 'tailagent',
                 roomId,

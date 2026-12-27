@@ -239,7 +239,6 @@ export function FleetView({
         <div className="ta-subpage-header">
           <div>
             <h1 className="ta-subpage-title">{t('fleet.title')}</h1>
-            <p className="ta-subpage-subtitle">{t('fleet.subtitle')}</p>
           </div>
           <div className="ta-chip-row">
             <Button
@@ -271,7 +270,7 @@ export function FleetView({
               }}
             />
             <Button
-              variant="primary"
+              variant="outline"
               size="sm"
               data-testid="ta-fleet-repo-submit"
               disabled={registering || !repoPath.trim()}
@@ -298,33 +297,34 @@ export function FleetView({
               <section key={node.peerId} className="ta-card ta-fleet-card" data-testid={`ta-fleet-node-${node.peerId}`}>
                 <div className="ta-fleet-card-head">
                   <div className="ta-fleet-node-title">
-                    <StateDot state={node.online ? 'done' : 'idle'} size={8} />
+                    <StateDot state={node.online ? 'done' : 'idle'} size={7} />
                     <strong>{node.displayName}</strong>
                     <span className="ta-mono-muted">@{node.agentHandle}</span>
                   </div>
-                  <div className="ta-chip-row">
-                    {node.isSelf ? (
-                      <Tag tone="info">{t('common.local')}</Tag>
-                    ) : (
-                      <Tag tone={node.sameAccount ? 'info' : 'neutral'}>
-                        {node.trustSource === 'lan-code'
-                          ? t('sidebar.lan')
-                          : node.sameAccount
-                            ? t('sidebar.sameAccount')
-                            : t('sidebar.shared')}
-                      </Tag>
-                    )}
-                    {node.os && <Tag tone="neutral">{node.os}</Tag>}
-                    {node.pluginVersion && <Tag tone="neutral">v{node.pluginVersion}</Tag>}
-                  </div>
+                  <span className="ta-fleet-node-meta">
+                    {[
+                      node.isSelf
+                        ? t('common.local')
+                        : (node.trustSource === 'lan-code'
+                            ? t('sidebar.lan')
+                            : node.sameAccount
+                              ? t('sidebar.sameAccount')
+                              : t('sidebar.shared')),
+                      node.os,
+                      node.pluginVersion ? `v${node.pluginVersion}` : undefined,
+                    ].filter(Boolean).join(' · ')}
+                  </span>
                 </div>
 
                 {node.settings && (
-                  <div className="ta-chip-row">
-                    <Tag tone="neutral">{t('fleet.modelMouth')}: {node.settings.mouthModel || 'auto'}</Tag>
-                    <Tag tone="neutral">{t('fleet.modelBrain')}: {node.settings.brainModel}</Tag>
-                    <Tag tone="neutral">{t('fleet.modelHand')}: {node.settings.handCli}:{node.settings.handModel}</Tag>
-                    <Tag tone="warning">{node.settings.permissionPreset}</Tag>
+                  <div className="ta-fleet-spec-line">
+                    {t('fleet.modelMouth')}: {node.settings.mouthModel || 'auto'}
+                    {' · '}
+                    {t('fleet.modelBrain')}: {node.settings.brainModel}
+                    {' · '}
+                    {t('fleet.modelHand')}: {node.settings.handCli}:{node.settings.handModel}
+                    {' · '}
+                    {node.settings.permissionPreset}
                   </div>
                 )}
 
@@ -396,7 +396,7 @@ export function FleetView({
                                     return (
                                       <div key={ws.workspaceId} className="ta-project-ws-entry">
                                         <div className="ta-project-ws-row">
-                                          <Tag tone={ws.kind === 'main' ? 'info' : 'warning'}>{ws.kind}</Tag>
+                                          <span className="ta-ws-kind-label">{ws.kind}</span>
                                           <span className="ta-mono-strong">{ws.branch ?? 'detached'}</span>
                                           {isLocked && <Tag tone="warning">{t('fleet.lockedBadge')}</Tag>}
                                           {ws.isDirty && (
@@ -405,7 +405,7 @@ export function FleetView({
                                             </Tag>
                                           )}
                                           {activeHs.length > 0 && (
-                                            <Tag tone="info">{activeHs.length} active</Tag>
+                                            <span className="ta-mono-muted">{activeHs.length} active</span>
                                           )}
                                           <span className="ta-ws-path-ellipsis" title={ws.path}>{ws.path}</span>
                                         </div>
@@ -448,8 +448,24 @@ export function FleetView({
                               task.status === 'running' ||
                               task.status === 'awaiting_approval' ||
                               task.status === 'verifying';
+                            const isAnomaly =
+                              task.status === 'failed' ||
+                              task.status === 'stopped' ||
+                              task.status === 'cancelled';
                             return (
-                              <div key={task.taskId} className="ta-fleet-task-row">
+                              <div
+                                key={task.taskId}
+                                role="button"
+                                tabIndex={0}
+                                className="ta-fleet-task-row ta-row-clickable"
+                                onClick={() => onJumpToTask(task.roomId, task.taskId)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    onJumpToTask(task.roomId, task.taskId);
+                                  }
+                                }}
+                              >
                                 <div className="ta-fleet-task-info">
                                   <strong>{task.title}</strong>
                                   <span className="ta-mono-muted">
@@ -457,34 +473,42 @@ export function FleetView({
                                     {task.headSha ? ` · ${task.headSha.slice(0, 7)}` : ''}
                                   </span>
                                 </div>
-                                <div className="ta-chip-row">
-                                  {task.reviewVerdict && (
-                                    <Tag tone={task.reviewVerdict === 'approved' ? 'success' : 'danger'}>
-                                      {task.reviewVerdict}
-                                    </Tag>
+                                <div className="ta-chip-row ta-row-trailing">
+                                  {task.reviewVerdict && task.reviewVerdict !== 'approved' && (
+                                    <Tag tone="danger">{task.reviewVerdict}</Tag>
+                                  )}
+                                  {task.reviewVerdict === 'approved' && (
+                                    <span className="ta-mono-muted">{task.reviewVerdict}</span>
                                   )}
                                   {task.needsReverify && (
                                     <Tag tone="warning">{t('fleet.needsReverify')}</Tag>
                                   )}
-                                  <Tag tone={task.status === 'merged' ? 'success' : task.status === 'queued' ? 'info' : task.status === 'cancelled' ? 'danger' : 'neutral'}>
-                                    {task.status}
-                                  </Tag>
+                                  {isAnomaly ? (
+                                    <Tag tone="danger">{task.status}</Tag>
+                                  ) : (
+                                    <span className="ta-inline-status">
+                                      <StateDot
+                                        state={isRunning ? 'ongoing' : task.status === 'merged' || task.status === 'completed' ? 'done' : 'idle'}
+                                        size={6}
+                                      />
+                                      <span>{task.status}</span>
+                                    </span>
+                                  )}
                                   {isRunning && (
                                     <button
                                       type="button"
                                       className="ta-mini-btn ta-danger"
-                                      onClick={() => void onStopTask(task.taskId)}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void onStopTask(task.taskId);
+                                      }}
                                     >
                                       {t('fleet.stopSession')}
                                     </button>
                                   )}
-                                  <button
-                                    type="button"
-                                    className="ta-mini-btn"
-                                    onClick={() => onJumpToTask(task.roomId, task.taskId)}
-                                  >
-                                    {t('fleet.openTask')}
-                                  </button>
+                                  <span className="ta-row-chevron" aria-hidden="true">
+                                    <IconChevronRightOutlineRegular size={13} />
+                                  </span>
                                 </div>
                               </div>
                             );
@@ -512,7 +536,7 @@ export function FleetView({
                               <div className="ta-project-ws-list">
                                 {projWs.map((ws, idx) => (
                                   <div key={`${ws.projectSlug}-${ws.branch ?? idx}`} className="ta-project-ws-row">
-                                    <Tag tone={ws.kind === 'main' ? 'info' : 'warning'}>{ws.kind}</Tag>
+                                    <span className="ta-ws-kind-label">{ws.kind}</span>
                                     <span className="ta-mono-strong">{ws.branch ?? 'detached'}</span>
                                     {ws.writeLocked && <Tag tone="warning">{t('fleet.lockedBadge')}</Tag>}
                                     {ws.isDirty && (
@@ -521,7 +545,7 @@ export function FleetView({
                                       </Tag>
                                     )}
                                     {ws.activeHandSessions > 0 && (
-                                      <Tag tone="info">{ws.activeHandSessions} active</Tag>
+                                      <span className="ta-mono-muted">{ws.activeHandSessions} active</span>
                                     )}
                                   </div>
                                 ))}
@@ -542,7 +566,10 @@ export function FleetView({
                                 <strong>{rt.title}</strong>
                                 <span className="ta-mono-muted">{rt.playbookName} · rev {rt.currentRev}</span>
                               </div>
-                              <Tag tone={rt.status === 'ready_to_merge' ? 'success' : 'info'}>{rt.status}</Tag>
+                              <span className="ta-inline-status">
+                                <StateDot state={rt.status === 'ready_to_merge' ? 'done' : 'ongoing'} size={6} />
+                                <span>{rt.status}</span>
+                              </span>
                             </div>
                           ))}
                         </div>
@@ -616,14 +643,39 @@ export function FleetView({
               {mergeQueue.map((entry) => {
                 const chosenReviewer = reviewTargets[entry.taskId] ?? '';
                 const canReview = entry.status !== 'merged' && entry.readiness !== 'ready' && entry.readiness !== 'locked';
+                const isMergeAlert =
+                  entry.readiness === 'needs_reverify' ||
+                  entry.readiness === 'dirty' ||
+                  entry.readiness === 'locked' ||
+                  entry.readiness === 'blocked_by_dependency' ||
+                  entry.readiness === 'changes_requested' ||
+                  entry.readiness === 'blocked' ||
+                  entry.readiness === 'conflict_circuit_broken';
                 return (
-                  <div key={entry.taskId} className="ta-merge-row" data-testid={`ta-merge-item-${entry.taskId}`}>
+                  <div
+                    key={entry.taskId}
+                    role="button"
+                    tabIndex={0}
+                    className="ta-merge-row ta-row-clickable"
+                    data-testid={`ta-merge-item-${entry.taskId}`}
+                    onClick={() => onJumpToTask(entry.roomId, entry.taskId)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onJumpToTask(entry.roomId, entry.taskId);
+                      }
+                    }}
+                  >
                     <div className="ta-merge-info">
                       <div className="ta-merge-title-line">
                         <strong>{entry.title}</strong>
-                        <Tag tone={mergeTone(entry.readiness)}>{entry.readiness}</Tag>
+                        {isMergeAlert ? (
+                          <Tag tone={mergeTone(entry.readiness)}>{entry.readiness}</Tag>
+                        ) : (
+                          <span className="ta-mono-muted">{entry.readiness}</span>
+                        )}
                         {entry.blindReviewVerified && entry.reviewVerdict === 'approved' && (
-                          <Tag tone="success">{t('fleet.verifiedBadge')}</Tag>
+                          <span className="ta-mono-muted">· {t('fleet.verifiedBadge')}</span>
                         )}
                       </div>
                       <div className="ta-mono-muted">
@@ -636,7 +688,7 @@ export function FleetView({
                         <div className="ta-form-error">Conflict: {entry.conflictFiles.join(', ')}</div>
                       )}
                     </div>
-                    <div className="ta-chip-row">
+                    <div className="ta-chip-row ta-row-trailing" onClick={(e) => e.stopPropagation()}>
                       {canReview && (
                         <>
                           {remoteDispatchTargets.length > 0 && (
@@ -674,13 +726,13 @@ export function FleetView({
                           {t('fleet.mergeTaskBtn')}
                         </button>
                       )}
-                      <button
-                        type="button"
-                        className="ta-mini-btn"
+                      <span
+                        className="ta-row-chevron"
+                        aria-hidden="true"
                         onClick={() => onJumpToTask(entry.roomId, entry.taskId)}
                       >
-                        {t('fleet.openTask')}
-                      </button>
+                        <IconChevronRightOutlineRegular size={13} />
+                      </span>
                     </div>
                   </div>
                 );

@@ -12,6 +12,7 @@ export type WorkspaceId = string & { readonly __brand: 'WorkspaceId' };
 export type TaskId = string & { readonly __brand: 'TaskId' };
 export type HandSessionId = string & { readonly __brand: 'HandSessionId' };
 export type AuditId = string & { readonly __brand: 'AuditId' };
+export type AttachmentId = string & { readonly __brand: 'AttachmentId' };
 
 const PEER_ID_PATTERN = /^ta_[A-Za-z0-9_-]{16,44}$/;
 const ROOM_ID_PATTERN = /^rm_[A-Za-z0-9_-]{8,64}$/;
@@ -27,6 +28,8 @@ const WORKSPACE_ID_PATTERN = /^ws_[A-Za-z0-9_-]{8,64}$/;
 const TASK_ID_PATTERN = /^tsk_[A-Za-z0-9_-]{8,64}$/;
 const HAND_SESSION_ID_PATTERN = /^hs_[A-Za-z0-9_-]{8,64}$/;
 const AUDIT_ID_PATTERN = /^aud_[A-Za-z0-9_-]{8,64}$/;
+const ATTACHMENT_ID_PATTERN = /^att_[A-Za-z0-9_-]{8,64}$/;
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const HANDLE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 export function isPeerId(value: unknown): value is PeerId {
@@ -83,6 +86,14 @@ export function isHandSessionId(value: unknown): value is HandSessionId {
 
 export function isAuditId(value: unknown): value is AuditId {
   return typeof value === 'string' && AUDIT_ID_PATTERN.test(value);
+}
+
+export function isAttachmentId(value: unknown): value is AttachmentId {
+  return typeof value === 'string' && ATTACHMENT_ID_PATTERN.test(value);
+}
+
+export function isSha256Hex(value: unknown): value is string {
+  return typeof value === 'string' && SHA256_HEX_PATTERN.test(value);
 }
 
 export type GuestAgentPolicy = 'h2h_only' | 'approve_on_mention' | 'open_a2a';
@@ -189,6 +200,13 @@ export function parseHandSessionId(value: unknown): HandSessionId {
 export function parseAuditId(value: unknown): AuditId {
   if (!isAuditId(value)) {
     throw new Error(`Invalid AuditId: ${String(value)}`);
+  }
+  return value;
+}
+
+export function parseAttachmentId(value: unknown): AttachmentId {
+  if (!isAttachmentId(value)) {
+    throw new Error(`Invalid AttachmentId: ${String(value)}`);
   }
   return value;
 }
@@ -1029,6 +1047,17 @@ export interface RoomMember {
 
 export type SenderKind = 'human' | 'agent' | 'system';
 
+export interface RoomAttachment {
+  readonly attachmentId: string;
+  readonly sha256: string;
+  readonly name: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+  readonly originPeerId: PeerId;
+  readonly width?: number;
+  readonly height?: number;
+}
+
 export interface RoomMessage {
   readonly roomId: RoomId;
   readonly seq: number;
@@ -1046,6 +1075,7 @@ export interface RoomMessage {
   readonly senderDevicePeerId?: PeerId;
   readonly senderDeviceName?: string;
   readonly trace?: AgentExecutionTrace;
+  readonly attachments?: readonly RoomAttachment[];
 }
 
 export interface Room {
@@ -1324,6 +1354,7 @@ export interface TailAgentNodeConfig {
   readonly agyBin?: string;
   readonly brainAutoDispatch?: boolean;
   readonly gcIntervalMs?: number;
+  readonly maxAttachmentBytes?: number;
   readonly defaultNodeSettings?: Partial<NodeAgentSettings>;
   readonly now?: () => number;
 }

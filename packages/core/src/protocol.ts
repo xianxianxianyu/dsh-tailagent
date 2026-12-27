@@ -6,6 +6,7 @@ import {
   isAgentTraceStepKind,
   isAgentTraceStepStatus,
   isApprovalId,
+  isAttachmentId,
   isChainId,
   isChallengeId,
   isGuestAgentPolicy,
@@ -18,6 +19,7 @@ import {
   isPeerId,
   isRecord,
   isRoomId,
+  isSha256Hex,
   isTaskId,
   isTaskMode,
   isTaskReviewVerdict,
@@ -47,6 +49,7 @@ import {
   type PeerId,
   type PublicNodeInfo,
   type Room,
+  type RoomAttachment,
   type RoomId,
   type RoomMember,
   type RoomMessage,
@@ -383,6 +386,62 @@ export function parseAgentExecutionTrace(raw: unknown): AgentExecutionTrace | un
   });
 }
 
+export const MAX_ATTACHMENTS_PER_MESSAGE = 20;
+
+export function parseRoomAttachment(raw: unknown): RoomAttachment | undefined {
+  if (!isRecord(raw)) return undefined;
+  const attachmentId = readString(raw, 'attachmentId');
+  const sha256 = raw.sha256;
+  const name = readString(raw, 'name');
+  const mimeType = readString(raw, 'mimeType');
+  const sizeBytes = readNumber(raw, 'sizeBytes');
+  const originPeerId = raw.originPeerId;
+  if (
+    !attachmentId ||
+    !isAttachmentId(attachmentId) ||
+    !isSha256Hex(sha256) ||
+    !name ||
+    name.length > 255 ||
+    !mimeType ||
+    mimeType.length > 128 ||
+    sizeBytes === undefined ||
+    !Number.isInteger(sizeBytes) ||
+    sizeBytes < 0 ||
+    !isPeerId(originPeerId)
+  ) {
+    return undefined;
+  }
+  const width = raw.width;
+  const height = raw.height;
+  if (width !== undefined && (typeof width !== 'number' || !Number.isInteger(width) || width <= 0)) {
+    return undefined;
+  }
+  if (height !== undefined && (typeof height !== 'number' || !Number.isInteger(height) || height <= 0)) {
+    return undefined;
+  }
+  return {
+    attachmentId,
+    sha256,
+    name,
+    mimeType,
+    sizeBytes,
+    originPeerId,
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {}),
+  };
+}
+
+export function parseRoomAttachments(raw: unknown): RoomAttachment[] | undefined {
+  if (!Array.isArray(raw) || raw.length > MAX_ATTACHMENTS_PER_MESSAGE) return undefined;
+  const out: RoomAttachment[] = [];
+  for (const item of raw) {
+    const parsed = parseRoomAttachment(item);
+    if (!parsed) return undefined;
+    out.push(parsed);
+  }
+  return out;
+}
+
 export function parseRoomMessage(raw: unknown): RoomMessage | undefined {
   if (!isRecord(raw)) return undefined;
   const roomId = raw.roomId;
@@ -429,6 +488,11 @@ export function parseRoomMessage(raw: unknown): RoomMessage | undefined {
     trace = parseAgentExecutionTrace(raw.trace);
     if (!trace) return undefined;
   }
+  let attachments: RoomAttachment[] | undefined;
+  if (raw.attachments !== undefined) {
+    attachments = parseRoomAttachments(raw.attachments);
+    if (!attachments) return undefined;
+  }
   const mentions: MemberId[] = [];
   for (const m of raw.mentions) {
     if (!isMemberId(m)) return undefined;
@@ -451,6 +515,7 @@ export function parseRoomMessage(raw: unknown): RoomMessage | undefined {
     ...(rawDevicePeerId !== undefined ? { senderDevicePeerId: rawDevicePeerId } : {}),
     ...(rawDeviceName !== undefined ? { senderDeviceName: rawDeviceName } : {}),
     ...(trace !== undefined ? { trace } : {}),
+    ...(attachments !== undefined && attachments.length > 0 ? { attachments } : {}),
   };
 }
 
@@ -688,6 +753,7 @@ export const LOCAL_WS_FEATURES = [
   'task-panel',
   'task-dispatch',
   'fleet-telemetry',
+  'attachments',
 ] as const;
 
 export const KNOWN_WS_FRAME_TYPES = new Set<string>([
@@ -756,6 +822,7 @@ export type WsFrame =
       readonly hop?: number;
       readonly messageId: MessageId;
       readonly trace?: AgentExecutionTrace;
+      readonly attachments?: readonly RoomAttachment[];
     }
   | { readonly type: 'room.ack'; readonly requestId: string; readonly ok: true; readonly message: RoomMessage }
   | { readonly type: 'room.ack'; readonly requestId: string; readonly ok: false; readonly error: string }
@@ -1254,6 +1321,11 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
         trace = parseAgentExecutionTrace(raw.trace);
         if (!trace) return undefined;
       }
+      let attachments: RoomAttachment[] | undefined;
+      if (raw.attachments !== undefined) {
+        attachments = parseRoomAttachments(raw.attachments);
+        if (!attachments) return undefined;
+      }
       return {
         type: 'room.send',
         requestId,
@@ -1264,6 +1336,7 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
         ...(rawChain !== undefined ? { chainId: rawChain } : {}),
         ...(hop !== undefined ? { hop } : {}),
         ...(trace !== undefined ? { trace } : {}),
+        ...(attachments !== undefined && attachments.length > 0 ? { attachments } : {}),
       };
     }
     case 'room.ack': {

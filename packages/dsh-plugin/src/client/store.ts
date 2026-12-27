@@ -20,6 +20,7 @@ import type {
   ProjectRecord,
   PublicNodeInfo,
   Room,
+  RoomAttachment,
   RoomInviteRecord,
   RoomKnockRecord,
   RoomMessage,
@@ -915,8 +916,20 @@ export class TailAgentClientStore {
     return room;
   };
 
-  sendMessage = async (roomId: string, content: string): Promise<RoomMessage> => {
-    const message = await rpcCall('sendMessage', { roomId, content }, this.abort.signal);
+  sendMessage = async (
+    roomId: string,
+    content: string,
+    attachments?: readonly RoomAttachment[],
+  ): Promise<RoomMessage> => {
+    const message = await rpcCall(
+      'sendMessage',
+      {
+        roomId,
+        content,
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      },
+      this.abort.signal,
+    );
     const prev = this.state.getSnapshot();
     const existing = prev.messagesByRoom[roomId] ?? [];
     if (this.loadedRooms.has(roomId)) {

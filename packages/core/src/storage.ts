@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { parseAgentExecutionTrace } from './protocol.ts';
+import { parseAgentExecutionTrace, parseRoomAttachments } from './protocol.ts';
 import { sanitizeStoredNodeSettings, WorkspaceTaskStore } from './workspace-store.ts';
 import {
   formatTaShareLink,
@@ -10,6 +10,7 @@ import {
   isInviteId,
   isPeerId,
   isRecord,
+  isSha256Hex,
   parseApprovalId,
   parseChainId,
   parseInviteId,
@@ -36,6 +37,7 @@ import {
   type PeerId,
   type PendingMatchRequest,
   type Room,
+  type RoomAttachment,
   type RoomGrantRecord,
   type RoomGrantRole,
   type RoomId,
@@ -205,6 +207,16 @@ function rowToMessage(row: unknown): RoomMessage {
       trace = undefined;
     }
   }
+  let attachments: RoomAttachment[] | undefined;
+  const rawAttachmentsJson = asNullableString(row.attachments_json);
+  if (rawAttachmentsJson) {
+    try {
+      const parsed: unknown = JSON.parse(rawAttachmentsJson);
+      attachments = parseRoomAttachments(parsed);
+    } catch {
+      attachments = undefined;
+    }
+  }
   return {
     roomId: parseRoomId(row.room_id),
     seq: asNumber(row.seq),
@@ -222,6 +234,7 @@ function rowToMessage(row: unknown): RoomMessage {
     ...(senderDevicePeerId ? { senderDevicePeerId } : {}),
     ...(senderDeviceName ? { senderDeviceName } : {}),
     ...(trace ? { trace } : {}),
+    ...(attachments && attachments.length > 0 ? { attachments } : {}),
   };
 }
 
@@ -255,6 +268,7 @@ export interface AppendRoomMessageInput {
   readonly senderDevicePeerId?: PeerId;
   readonly senderDeviceName?: string;
   readonly trace?: AgentExecutionTrace;
+  readonly attachments?: readonly RoomAttachment[];
   readonly resetCircuitBreaker?: boolean;
   readonly setCircuitBrokenChainId?: ChainId | null;
 }
@@ -520,6 +534,7 @@ export class TailAgentStorage {
         sender_device_peer_id TEXT,
         sender_device_name TEXT,
         trace_json TEXT,
+        attachments_json TEXT,
         PRIMARY KEY (room_id, seq),
         FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
       );
@@ -793,6 +808,7 @@ export class TailAgentStorage {
     this.ensureColumn('messages', 'sender_device_peer_id', 'TEXT');
     this.ensureColumn('messages', 'sender_device_name', 'TEXT');
     this.ensureColumn('messages', 'trace_json', 'TEXT');
+    this.ensureColumn('messages', 'attachments_json', 'TEXT');
     this.ensureColumn('local_profile', 'node_settings_json', 'TEXT');
     this.ensureColumn('tasks', 'summary', 'TEXT');
     this.ensureColumn('tasks', 'error_message', 'TEXT');
@@ -1306,8 +1322,8 @@ export class TailAgentStorage {
         INSERT INTO messages (
           room_id, seq, message_id, sender_member_id, sender_peer_id,
           sender_kind, sender_handle, content, mentions_json, hop,
-          max_hops, chain_id, created_at, sender_device_peer_id, sender_device_name, trace_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          max_hops, chain_id, created_at, sender_device_peer_id, sender_device_name, trace_json, attachments_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         input.roomId,
         seq,
@@ -1325,6 +1341,7 @@ export class TailAgentStorage {
         input.senderDevicePeerId ?? null,
         input.senderDeviceName ?? null,
         input.trace ? JSON.stringify(sanitizeAgentExecutionTrace(input.trace, { forPersistence: true })) : null,
+        input.attachments && input.attachments.length > 0 ? JSON.stringify(input.attachments) : null,
       );
 
       this.db.prepare(`
@@ -1359,8 +1376,8 @@ export class TailAgentStorage {
         INSERT INTO messages (
           room_id, seq, message_id, sender_member_id, sender_peer_id,
           sender_kind, sender_handle, content, mentions_json, hop,
-          max_hops, chain_id, created_at, sender_device_peer_id, sender_device_name, trace_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          max_hops, chain_id, created_at, sender_device_peer_id, sender_device_name, trace_json, attachments_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         message.roomId,
         message.seq,
@@ -1378,6 +1395,7 @@ export class TailAgentStorage {
         message.senderDevicePeerId ?? null,
         message.senderDeviceName ?? null,
         message.trace ? JSON.stringify(sanitizeAgentExecutionTrace(message.trace, { forPersistence: true })) : null,
+        message.attachments && message.attachments.length > 0 ? JSON.stringify(message.attachments) : null,
       );
 
       const nextSeq = Math.max(room.nextSeq, message.seq + 1);
@@ -1427,6 +1445,71 @@ export class TailAgentStorage {
   getRoomMessageById(messageId: MessageId): RoomMessage | undefined {
     const row = this.db.prepare('SELECT * FROM messages WHERE message_id = ?').get(messageId);
     return row ? rowToMessage(row) : undefined;
+  }
+
+  getGuestMinVisibleSeq(roomId: RoomId, joinedSeq: number, historyBackfill: number): number {
+    if (historyBackfill <= 0) {
+      return joinedSeq + 1;
+    }
+    const row = this.db
+      .prepare('SELECT MIN(seq) AS min_seq FROM (SELECT seq FROM messages WHERE room_id = ? AND seq <= ? ORDER BY seq DESC LIMIT ?)')
+      .get(roomId, joinedSeq, historyBackfill);
+    if (isRecord(row) && typeof row.min_seq === 'number' && Number.isFinite(row.min_seq)) {
+      return row.min_seq;
+    }
+    return joinedSeq + 1;
+  }
+
+  findRoomBlobAttachment(
+    roomId: RoomId,
+    sha256: string,
+    options?: { readonly minSeq?: number },
+  ): { readonly attachment: RoomAttachment; readonly seq: number } | undefined {
+    if (!isSha256Hex(sha256)) return undefined;
+    const rows = options?.minSeq !== undefined
+      ? this.db
+          .prepare('SELECT seq, attachments_json FROM messages WHERE room_id = ? AND attachments_json IS NOT NULL AND seq >= ? ORDER BY seq DESC')
+          .all(roomId, options.minSeq)
+      : this.db
+          .prepare('SELECT seq, attachments_json FROM messages WHERE room_id = ? AND attachments_json IS NOT NULL ORDER BY seq DESC')
+          .all(roomId);
+    for (const row of rows) {
+      if (!isRecord(row)) continue;
+      const rawJson = asNullableString(row.attachments_json);
+      if (!rawJson) continue;
+      try {
+        const parsed = parseRoomAttachments(JSON.parse(rawJson));
+        const match = parsed?.find((item) => item.sha256 === sha256);
+        if (match) {
+          return { attachment: match, seq: asNumber(row.seq) };
+        }
+      } catch {
+        // Skip malformed attachments_json row.
+      }
+    }
+    return undefined;
+  }
+
+  listAllReferencedBlobSha256s(): Set<string> {
+    const out = new Set<string>();
+    const rows = this.db
+      .prepare('SELECT attachments_json FROM messages WHERE attachments_json IS NOT NULL')
+      .all();
+    for (const row of rows) {
+      if (!isRecord(row)) continue;
+      const rawJson = asNullableString(row.attachments_json);
+      if (!rawJson) continue;
+      try {
+        const parsed = parseRoomAttachments(JSON.parse(rawJson));
+        if (!parsed) continue;
+        for (const item of parsed) {
+          if (isSha256Hex(item.sha256)) out.add(item.sha256);
+        }
+      } catch {
+        // Ignore malformed row during GC scan.
+      }
+    }
+    return out;
   }
 
   insertRoomInvite(input: InsertRoomInviteInput): RoomInviteRecord {

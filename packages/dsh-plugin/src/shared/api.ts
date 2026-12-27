@@ -51,6 +51,7 @@ import type {
   ProjectRecord,
   PublicNodeInfo,
   Room,
+  RoomAttachment,
   RoomGrantRecord,
   RoomInviteRecord,
   RoomKnockRecord,
@@ -128,6 +129,7 @@ export type {
   ProjectRecord,
   PublicNodeInfo,
   Room,
+  RoomAttachment,
   RoomGrantRecord,
   RoomInviteRecord,
   RoomKnockRecord,
@@ -155,10 +157,14 @@ export type {
 /** Exact owner-authenticated routes registered via `@deepseek-ai/dsh-client-connection`. */
 export const TAILAGENT_RPC_PATH = '/api/tailagent.rpc';
 export const TAILAGENT_EVENTS_PATH = '/api/tailagent.events';
+export const TAILAGENT_UPLOAD_PATH = '/api/tailagent.upload';
+export const TAILAGENT_BLOB_PATH = '/api/tailagent.blob';
 
 /** Document-relative forms so requests work under both `dsh web` and Desktop `dsh-app://`. */
 export const TAILAGENT_RPC_ROUTE = TAILAGENT_RPC_PATH.slice(1);
 export const TAILAGENT_EVENTS_ROUTE = TAILAGENT_EVENTS_PATH.slice(1);
+export const TAILAGENT_UPLOAD_ROUTE = TAILAGENT_UPLOAD_PATH.slice(1);
+export const TAILAGENT_BLOB_ROUTE = TAILAGENT_BLOB_PATH.slice(1);
 
 export type TailnetMatchResponse =
   | { readonly status: 'matched'; readonly peer: MatchedPeer }
@@ -216,7 +222,7 @@ export interface TailAgentRpcMap {
     output: readonly RoomMessage[];
   };
   sendMessage: {
-    input: { readonly roomId: string; readonly content: string };
+    input: { readonly roomId: string; readonly content: string; readonly attachments?: readonly RoomAttachment[] };
     output: RoomMessage;
   };
   updateProfile: {

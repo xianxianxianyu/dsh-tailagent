@@ -4,11 +4,14 @@ import {
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent,
+  type DragEvent,
   type KeyboardEvent,
 } from 'react';
 import {
   Button,
   IconChecklistOutlineRegular,
+  IconCloseOutlineRegular,
   IconCopyOutlineRegular,
   IconPanelLeftOutlineRegular,
   IconPlusOutlineRegular,
@@ -29,6 +32,7 @@ import {
   type PlaybookDetail,
   type PlaybookListResult,
   type Room,
+  type RoomAttachment,
   type RoomInviteRecord,
   type RoomKnockRecord,
   type RoomMember,
@@ -43,16 +47,20 @@ import {
   type SlashPlaybookEntry,
 } from '../../shared/slash-catalog.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
+import { buildAttachmentBlobUrl, uploadAttachment } from '../transport.ts';
 import {
   avatarBackground,
   avatarInitials,
+  formatBytes,
   formatDurationMMSS,
   formatGutterTime,
   formatShortTime,
   formatSixDigitSpaced,
   formatTemplate,
+  isPreviewableImageMime,
   memberDisplayName,
   peerBadgeInfo,
+  readImageFileDimensions,
   resolveHumanDevicesInfo,
   resolveMessageMember,
   shouldGroupMessage,
@@ -102,7 +110,7 @@ interface ChatPaneProps {
   readonly onApproveAgentWake: (approvalId: string) => Promise<void>;
   readonly onDenyAgentWake: (approvalId: string) => Promise<void>;
   readonly onCopied: () => void;
-  readonly onSendMessage: (roomId: string, content: string) => Promise<void>;
+  readonly onSendMessage: (roomId: string, content: string, attachments?: readonly RoomAttachment[]) => Promise<void>;
   readonly onStopAgentTurn: (roomId: string, agentMemberId: string, agentHandle: string) => Promise<void>;
   readonly onDecideToolApproval: (
     roomId: string,
@@ -113,6 +121,52 @@ interface ChatPaneProps {
 }
 
 const POLICY_CYCLE: readonly GuestAgentPolicy[] = ['h2h_only', 'approve_on_mention', 'open_a2a'];
+
+interface PendingAttachment {
+  readonly id: string;
+  readonly file: File;
+  readonly name: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+  readonly previewUrl: string | null;
+  readonly status: 'uploading' | 'ready' | 'error';
+  readonly attachment?: RoomAttachment;
+  readonly error?: string;
+}
+
+function FileGlyph() {
+  return (
+    <svg width={15} height={15} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+      <polyline points="14 2 14 8 20 8" />
+    </svg>
+  );
+}
+
+function DownloadGlyph() {
+  return (
+    <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+      <polyline points="7 10 12 15 17 10" />
+      <line x1="12" y1="15" x2="12" y2="3" />
+    </svg>
+  );
+}
+
+function makeScreenshotFilename(mimeType: string): string {
+  const now = new Date();
+  const stamp = [now.getHours(), now.getMinutes(), now.getSeconds()]
+    .map((n) => String(n).padStart(2, '0'))
+    .join('');
+  const ext = mimeType === 'image/jpeg'
+    ? 'jpg'
+    : mimeType === 'image/webp'
+      ? 'webp'
+      : mimeType === 'image/gif'
+        ? 'gif'
+        : 'png';
+  return `screenshot-${stamp}.${ext}`;
+}
 
 interface MentionQueryState {
   readonly start: number;
@@ -177,16 +231,153 @@ export function ChatPane({
   const [showJumpLatest, setShowJumpLatest] = useState(false);
   const [membersOpen, setMembersOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [pendingAttachments, setPendingAttachments] = useState<readonly PendingAttachment[]>([]);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [lightbox, setLightbox] = useState<{ readonly attachment: RoomAttachment; readonly url: string } | null>(null);
   const uiLocale: 'zh' | 'en' = t('pb.badgeReadOnly') === 'main 只读' ? 'zh' : 'en';
 
   const feedRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const composerWrapRef = useRef<HTMLDivElement>(null);
   const composerCardRef = useRef<HTMLDivElement>(null);
   const slashPaletteRef = useRef<SlashPaletteHandle>(null);
   const membersAnchorRef = useRef<HTMLDivElement>(null);
+  const dragDepthRef = useRef(0);
+  const pendingSeqRef = useRef(0);
+  const objectUrlsRef = useRef<Set<string>>(new Set());
   const stickBottomRef = useRef(true);
   const lastRoomIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const urls = objectUrlsRef.current;
+    return () => {
+      for (const url of urls) URL.revokeObjectURL(url);
+      urls.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setLightbox(null);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [lightbox]);
+
+  const isClosed = Boolean(room && room.closedAt !== null);
+
+  const queueFilesForUpload = useCallback((fileList: readonly File[]) => {
+    if (!room || isClosed || fileList.length === 0) return;
+    for (const rawFile of fileList) {
+      pendingSeqRef.current += 1;
+      const localId = `pend_${Date.now()}_${pendingSeqRef.current}`;
+      const fileName = rawFile.name && rawFile.name.trim()
+        ? rawFile.name
+        : (isPreviewableImageMime(rawFile.type) ? makeScreenshotFilename(rawFile.type) : 'file');
+      const normalizedFile = fileName === rawFile.name
+        ? rawFile
+        : new File([rawFile], fileName, { type: rawFile.type || 'application/octet-stream' });
+      const previewUrl = isPreviewableImageMime(normalizedFile.type) ? URL.createObjectURL(normalizedFile) : null;
+      if (previewUrl) objectUrlsRef.current.add(previewUrl);
+
+      const entry: PendingAttachment = {
+        id: localId,
+        file: normalizedFile,
+        name: fileName,
+        mimeType: normalizedFile.type || 'application/octet-stream',
+        sizeBytes: normalizedFile.size,
+        previewUrl,
+        status: 'uploading',
+      };
+      setPendingAttachments((prev) => [...prev, entry]);
+
+      void (async () => {
+        try {
+          const dims = await readImageFileDimensions(normalizedFile);
+          const uploaded = await uploadAttachment(normalizedFile, dims);
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.id === localId
+                ? { ...item, status: 'ready', attachment: uploaded, mimeType: uploaded.mimeType, sizeBytes: uploaded.sizeBytes }
+                : item,
+            ),
+          );
+        } catch (err) {
+          const message = err instanceof Error ? err.message : t('composer.uploadFailed');
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.id === localId ? { ...item, status: 'error', error: message } : item,
+            ),
+          );
+        }
+      })();
+    }
+  }, [room, isClosed, t]);
+
+  const removePendingAttachment = useCallback((id: string) => {
+    setPendingAttachments((prev) => {
+      const target = prev.find((item) => item.id === id);
+      if (target?.previewUrl) {
+        URL.revokeObjectURL(target.previewUrl);
+        objectUrlsRef.current.delete(target.previewUrl);
+      }
+      return prev.filter((item) => item.id !== id);
+    });
+  }, []);
+
+  const handlePaste = useCallback((e: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!room || isClosed) return;
+    const files: File[] = [];
+    for (const item of Array.from(e.clipboardData?.items ?? [])) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length === 0 && e.clipboardData?.files?.length) {
+      files.push(...Array.from(e.clipboardData.files));
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      queueFilesForUpload(files);
+    }
+  }, [room, isClosed, queueFilesForUpload]);
+
+  const handleDragEnter = useCallback((e: DragEvent<HTMLElement>) => {
+    if (!room || isClosed) return;
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragOver(true);
+  }, [room, isClosed]);
+
+  const handleDragOver = useCallback((e: DragEvent<HTMLElement>) => {
+    if (!room || isClosed) return;
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  }, [room, isClosed]);
+
+  const handleDragLeave = useCallback((e: DragEvent<HTMLElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setIsDragOver(false);
+  }, []);
+
+  const handleDrop = useCallback((e: DragEvent<HTMLElement>) => {
+    if (!room || isClosed) return;
+    if (!e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDragOver(false);
+    queueFilesForUpload(Array.from(e.dataTransfer.files));
+  }, [room, isClosed, queueFilesForUpload]);
 
   const markdownLabels = useMemo<MarkdownLabels>(
     () => ({
@@ -283,6 +474,18 @@ export function ChatPane({
     setMembersOpen(false);
     setSlashForceOpen(false);
     setSlashDismissedKey(null);
+    setLightbox(null);
+    setIsDragOver(false);
+    dragDepthRef.current = 0;
+    setPendingAttachments((prev) => {
+      for (const item of prev) {
+        if (item.previewUrl) {
+          URL.revokeObjectURL(item.previewUrl);
+          objectUrlsRef.current.delete(item.previewUrl);
+        }
+      }
+      return [];
+    });
   }, [room?.roomId]);
 
   const mentionQuery = useMemo(
@@ -299,8 +502,6 @@ export function ChatPane({
     const humans = room.members.filter((m) => m.kind === 'human' && matchFn(m));
     return { agents, humans, flat: [...agents, ...humans] };
   }, [room, mentionQuery]);
-
-  const isClosed = Boolean(room && room.closedAt !== null);
 
   const slashTrigger = useMemo(
     () => (room && !isClosed ? detectSlashTrigger(draft, cursorPos) : null),
@@ -355,17 +556,6 @@ export function ChatPane({
     },
     [draft, slashTrigger],
   );
-
-  const toggleSlashFromButton = useCallback(() => {
-    if (isClosed) return;
-    if (slashOpen) {
-      closeSlashPalette();
-    } else {
-      setSlashDismissedKey(null);
-      setSlashForceOpen(true);
-      requestAnimationFrame(() => textareaRef.current?.focus());
-    }
-  }, [isClosed, slashOpen, closeSlashPalette]);
 
   useEffect(() => {
     setMentionIdx(0);
@@ -444,25 +634,45 @@ export function ChatPane({
     void onChangeGuestPolicy(room.roomId, next).catch(() => {});
   };
 
+  const hasUploadingAttachment = pendingAttachments.some((item) => item.status === 'uploading');
+  const readyAttachments = useMemo(
+    () => pendingAttachments.flatMap((item) => (item.status === 'ready' && item.attachment ? [item.attachment] : [])),
+    [pendingAttachments],
+  );
+
   const handleSubmit = useCallback(async () => {
-    if (!room || sending) return;
+    if (!room || sending || hasUploadingAttachment) return;
     const content = draft.trim();
-    if (!content) return;
+    if (!content && readyAttachments.length === 0) return;
+    const prevPending = pendingAttachments;
+    const attachmentsToSend = readyAttachments;
     setSending(true);
     setDraft('');
     setCursorPos(0);
     setSlashForceOpen(false);
     setSlashDismissedKey(null);
+    setPendingAttachments([]);
     try {
-      await onSendMessage(room.roomId, content);
+      await onSendMessage(
+        room.roomId,
+        content,
+        attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
+      );
+      for (const item of prevPending) {
+        if (item.previewUrl) {
+          URL.revokeObjectURL(item.previewUrl);
+          objectUrlsRef.current.delete(item.previewUrl);
+        }
+      }
       stickBottomRef.current = true;
     } catch {
       setDraft(content);
+      setPendingAttachments(prevPending);
     } finally {
       setSending(false);
       textareaRef.current?.focus();
     }
-  }, [room, sending, draft, onSendMessage]);
+  }, [room, sending, hasUploadingAttachment, draft, readyAttachments, pendingAttachments, onSendMessage]);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -566,6 +776,7 @@ export function ChatPane({
     );
   }
 
+  const showHopPill = Boolean(room.circuitBrokenChainId || currentHop >= Math.max(2, maxHops - 2));
   const hopClass = room.circuitBrokenChainId
     ? 'ta-hop-pill ta-broken'
     : currentHop >= Math.max(1, maxHops - 1)
@@ -575,7 +786,13 @@ export function ChatPane({
   const ownerPeerInfo = peerBadgeInfo(room.ownerPeerId, snapshot);
 
   return (
-    <main className="ta-center">
+    <main
+      className={`ta-center${isDragOver ? ' ta-center-drag-over' : ''}`}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       <div className="ta-room-header">
         <div className="ta-header-left">
           <button
@@ -611,7 +828,7 @@ export function ChatPane({
           </div>
         </div>
         <div className="ta-header-right">
-          {isOwner && !isClosed && (
+          {isOwner && !isClosed && (activeInvite || room.members.some((m) => m.isGuest)) && (
             <Tooltip label={t('room.policyTooltip')} side="bottom">
               <button
                 type="button"
@@ -623,9 +840,11 @@ export function ChatPane({
               </button>
             </Tooltip>
           )}
-          <Pill className={hopClass}>
-            {formatTemplate(t('room.hopStatus'), { hop: currentHop, max: maxHops })}
-          </Pill>
+          {showHopPill && (
+            <Pill className={hopClass}>
+              {formatTemplate(t('room.hopStatus'), { hop: currentHop, max: maxHops })}
+            </Pill>
+          )}
           {isOwner && !isClosed && (
             <Button
               variant="outline"
@@ -837,7 +1056,8 @@ export function ChatPane({
                 const deviceName = msg.senderDeviceName || peerInfo.machine;
                 const isAgent = msg.senderKind === 'agent';
                 const isMultiDeviceHuman = !isAgent && Boolean(member && (member.devicePeerIds?.length ?? 0) > 1);
-                const isH2hZeroToken = msg.senderKind === 'human' && msg.mentions.length === 0;
+                const showAgentHopAlert = isAgent && msg.hop >= Math.max(1, msg.maxHops - 1);
+                const msgAttachments = msg.attachments ?? [];
 
                 return (
                   <article
@@ -862,22 +1082,17 @@ export function ChatPane({
                       {!grouped && (
                         <div className="ta-msg-head">
                           <span className="ta-msg-author">{displayName}</span>
-                          <Tag tone={isAgent ? 'info' : 'neutral'}>
-                            {isAgent ? t('msg.agent') : t('msg.human')}
-                          </Tag>
+                          {isAgent && <span className="ta-msg-role-label">{t('msg.agent')}</span>}
                           {member?.isGuest && <Tag tone="warning">{t('msg.guest')}</Tag>}
                           <span className="ta-msg-handle">@{effectiveHandle}</span>
-                          <span className={isMultiDeviceHuman ? 'ta-msg-via' : 'ta-msg-machine'}>
-                            {isMultiDeviceHuman
-                              ? formatTemplate(t('msg.viaDevice'), { device: deviceName })
-                              : deviceName}
-                          </span>
-                          <span className="ta-msg-time">{formatShortTime(msg.createdAt)}</span>
-                          {isH2hZeroToken && (
-                            <span className="ta-msg-token-chip">{t('msg.zeroTokens')}</span>
+                          {isMultiDeviceHuman && (
+                            <span className="ta-msg-via">
+                              {formatTemplate(t('msg.viaDevice'), { device: deviceName })}
+                            </span>
                           )}
-                          {isAgent && (
-                            <Tag tone={msg.hop >= msg.maxHops ? 'danger' : 'success'}>
+                          <span className="ta-msg-time">{formatShortTime(msg.createdAt)}</span>
+                          {showAgentHopAlert && (
+                            <Tag tone={msg.hop >= msg.maxHops ? 'danger' : 'warning'}>
                               {formatTemplate(t('msg.hopBadge'), { hop: msg.hop, max: msg.maxHops })}
                             </Tag>
                           )}
@@ -891,12 +1106,81 @@ export function ChatPane({
                           t={t}
                         />
                       )}
-                      <MessageBody
-                        content={msg.content}
-                        members={room.members}
-                        markdownLabels={markdownLabels}
-                        onMentionClick={insertMentionToken}
-                      />
+                      {msg.content.trim().length > 0 && (
+                        <MessageBody
+                          content={msg.content}
+                          members={room.members}
+                          markdownLabels={markdownLabels}
+                          onMentionClick={insertMentionToken}
+                        />
+                      )}
+                      {msgAttachments.length > 0 && (
+                        <div className="ta-msg-attachments" data-testid={`ta-msg-attachments-${msg.seq}`}>
+                          {msgAttachments.map((att) => {
+                            const isImg = isPreviewableImageMime(att.mimeType);
+                            if (isImg) {
+                              const imgUrl = buildAttachmentBlobUrl({
+                                roomId: room.roomId,
+                                sha256: att.sha256,
+                                name: att.name,
+                              });
+                              const aspectStyle =
+                                att.width && att.height
+                                  ? { aspectRatio: `${att.width} / ${att.height}` }
+                                  : undefined;
+                              return (
+                                <button
+                                  key={att.attachmentId}
+                                  type="button"
+                                  className="ta-att-image-btn"
+                                  data-testid={`ta-att-image-${att.sha256.slice(0, 8)}`}
+                                  onClick={() => setLightbox({ attachment: att, url: imgUrl })}
+                                >
+                                  <img
+                                    src={imgUrl}
+                                    alt={formatTemplate(t('msg.imagePreviewAlt'), { name: att.name })}
+                                    className="ta-att-image-thumb"
+                                    loading="lazy"
+                                    width={att.width}
+                                    height={att.height}
+                                    style={aspectStyle}
+                                  />
+                                </button>
+                              );
+                            }
+                            const dlUrl = buildAttachmentBlobUrl({
+                              roomId: room.roomId,
+                              sha256: att.sha256,
+                              name: att.name,
+                              download: true,
+                            });
+                            return (
+                              <div
+                                key={att.attachmentId}
+                                className="ta-att-file-card"
+                                data-testid={`ta-att-file-${att.sha256.slice(0, 8)}`}
+                              >
+                                <span className="ta-att-file-icon" aria-hidden="true">
+                                  <FileGlyph />
+                                </span>
+                                <div className="ta-att-file-info">
+                                  <span className="ta-att-file-name" title={att.name}>{att.name}</span>
+                                  <span className="ta-att-file-meta">{formatBytes(att.sizeBytes)}</span>
+                                </div>
+                                <a
+                                  className="ta-att-download-link"
+                                  href={dlUrl}
+                                  download={att.name}
+                                  data-testid={`ta-att-dl-${att.sha256.slice(0, 8)}`}
+                                >
+                                  <DownloadGlyph />
+                                  <span>{t('msg.downloadFile')}</span>
+                                </a>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   </article>
                 );
@@ -942,9 +1226,9 @@ export function ChatPane({
                     <div className="ta-msg-content">
                       <div className="ta-msg-head">
                         <span className="ta-msg-author">{displayName}</span>
-                        <Tag tone="info">{t('msg.agent')}</Tag>
+                        <span className="ta-msg-role-label">{t('msg.agent')}</span>
                         <span className="ta-msg-handle">@{status.agentHandle}</span>
-                        <span className="ta-msg-machine">{peerInfo.machine}</span>
+                        {peerInfo.machine && <span className="ta-msg-via">{peerInfo.machine}</span>}
                       </div>
                       <ChainOfThoughtCard
                         mode="live"
@@ -998,11 +1282,11 @@ export function ChatPane({
                       }}
                     >
                       <span className="ta-mention-option-main">
-                        <Tag tone="info">{t('msg.agent')}</Tag>
+                        <span className="ta-msg-role-label">{t('msg.agent')}</span>
                         <span className="ta-mention-option-handle">@{m.handle}</span>
                         <span className="ta-mention-option-name">{peerInfo.machine}</span>
                       </span>
-                      <Tag tone="neutral">{peerInfo.label}</Tag>
+                      <span className="ta-mono-muted">{peerInfo.label}</span>
                     </button>
                   );
                 })}
@@ -1030,11 +1314,11 @@ export function ChatPane({
                       }}
                     >
                       <span className="ta-mention-option-main">
-                        <Tag tone="neutral">{t('msg.human')}</Tag>
+                        <span className="ta-msg-role-label">{t('msg.human')}</span>
                         <span className="ta-mention-option-handle">@{m.handle}</span>
                         <span className="ta-mention-option-name">{memberDisplayName(m, m.handle)}</span>
                       </span>
-                      <Tag tone={humanInfo.deviceIds.length > 1 ? 'info' : 'neutral'}>{badgeText}</Tag>
+                      <span className="ta-mono-muted">{badgeText}</span>
                     </button>
                   );
                 })}
@@ -1064,20 +1348,69 @@ export function ChatPane({
           onClose={closeSlashPalette}
         />
 
-        <div className="ta-composer-card" ref={composerCardRef}>
+        <div className={`ta-composer-card${isDragOver ? ' ta-drag-over' : ''}`} ref={composerCardRef}>
+          {pendingAttachments.length > 0 && (
+            <div className="ta-pending-attachments" data-testid="ta-pending-attachments">
+              {pendingAttachments.map((item) => (
+                <div
+                  key={item.id}
+                  className={`ta-pending-chip${item.previewUrl ? ' ta-is-image' : ''}${item.status === 'error' ? ' ta-is-error' : ''}`}
+                  data-testid={`ta-pending-att-${item.id}`}
+                >
+                  {item.previewUrl ? (
+                    <img src={item.previewUrl} alt={item.name} className="ta-pending-thumb" />
+                  ) : (
+                    <span className="ta-pending-file-icon" aria-hidden="true">
+                      <FileGlyph />
+                    </span>
+                  )}
+                  <div className="ta-pending-meta">
+                    <span className="ta-pending-name" title={item.name}>{item.name}</span>
+                    <span className="ta-pending-sub">
+                      {item.status === 'uploading'
+                        ? t('composer.uploading')
+                        : item.status === 'error'
+                          ? (item.error ?? t('composer.uploadFailed'))
+                          : formatBytes(item.sizeBytes)}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="ta-pending-remove"
+                    aria-label={t('composer.removeAttachment')}
+                    onClick={() => removePendingAttachment(item.id)}
+                  >
+                    <IconCloseOutlineRegular size={11} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           <div className="ta-composer-input-row">
-            <Tooltip label={t('slash.triggerTooltip')} side="top">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="ta-file-input-hidden"
+              data-testid="ta-file-input"
+              tabIndex={-1}
+              onChange={(e) => {
+                const picked = Array.from(e.target.files ?? []);
+                e.target.value = '';
+                if (picked.length > 0) queueFilesForUpload(picked);
+              }}
+            />
+            <Tooltip label={t('composer.attachTooltip')} side="top">
               <button
                 type="button"
-                className={`ta-slash-trigger-btn${slashOpen ? ' ta-active' : ''}`}
-                data-testid="ta-slash-trigger-btn"
-                aria-label={t('slash.triggerAria')}
-                aria-expanded={slashOpen}
+                className="ta-attach-btn"
+                data-testid="ta-attach-btn"
+                aria-label={t('composer.attachAria')}
                 disabled={isClosed}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={toggleSlashFromButton}
+                onClick={() => fileInputRef.current?.click()}
               >
-                /
+                <IconPlusOutlineRegular size={15} />
               </button>
             </Tooltip>
             <textarea
@@ -1089,7 +1422,8 @@ export function ChatPane({
               disabled={isClosed}
               placeholder={isClosed
                 ? t('room.closedBanner')
-                : formatTemplate(t('composer.placeholder'), { room: room.name })}
+                : (isDragOver ? t('composer.dropHint') : formatTemplate(t('composer.placeholder'), { room: room.name }))}
+              onPaste={handlePaste}
               onChange={(e) => {
                 setDraft(e.target.value);
                 setCursorPos(e.target.selectionStart ?? e.target.value.length);
@@ -1106,7 +1440,7 @@ export function ChatPane({
               variant="primary"
               size="sm"
               data-testid="ta-send-btn"
-              disabled={isClosed || sending || draft.trim().length === 0}
+              disabled={isClosed || sending || hasUploadingAttachment || (draft.trim().length === 0 && readyAttachments.length === 0)}
               onClick={() => void handleSubmit()}
             >
               {t('composer.send')}
@@ -1114,6 +1448,61 @@ export function ChatPane({
           </div>
         </div>
       </div>
+
+      {lightbox && (
+        <div
+          className="ta-lightbox-backdrop"
+          data-testid="ta-image-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightbox.attachment.name}
+          onClick={() => setLightbox(null)}
+        >
+          <div className="ta-lightbox-card" onClick={(e) => e.stopPropagation()}>
+            <img
+              src={lightbox.url}
+              alt={lightbox.attachment.name}
+              className="ta-lightbox-img"
+            />
+            <div className="ta-lightbox-bar">
+              <div className="ta-lightbox-meta">
+                <span className="ta-lightbox-name">{lightbox.attachment.name}</span>
+                <span className="ta-lightbox-sub">
+                  {lightbox.attachment.width && lightbox.attachment.height
+                    ? `${lightbox.attachment.width}×${lightbox.attachment.height} · `
+                    : ''}
+                  {formatBytes(lightbox.attachment.sizeBytes)}
+                </span>
+              </div>
+              <div className="ta-lightbox-actions">
+                <a
+                  className="ta-att-download-link"
+                  href={buildAttachmentBlobUrl({
+                    roomId: room.roomId,
+                    sha256: lightbox.attachment.sha256,
+                    name: lightbox.attachment.name,
+                    download: true,
+                  })}
+                  download={lightbox.attachment.name}
+                  data-testid="ta-lightbox-download"
+                >
+                  <DownloadGlyph />
+                  <span>{t('msg.downloadOriginal')}</span>
+                </a>
+                <button
+                  type="button"
+                  className="ta-icon-btn"
+                  data-testid="ta-lightbox-close"
+                  aria-label={t('lightbox.close')}
+                  onClick={() => setLightbox(null)}
+                >
+                  <IconCloseOutlineRegular size={15} />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

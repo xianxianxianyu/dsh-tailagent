@@ -225,6 +225,26 @@ function makeMockAdapter() {
         return;
       }
 
+      if (promptText.includes('attachment-materialize-test')) {
+        const pathMatches = promptText.match(/->\s*(\S+)/g) ?? [];
+        const replyText = [
+          `Attachments materialized for ${handle}:`,
+          pathMatches.length > 0 ? pathMatches.join('\n') : '(none)',
+        ].join('\n');
+        if (logPath) {
+          appendFileSync(
+            logPath,
+            `${JSON.stringify({ at: Date.now(), handle, kind: 'attachment-materialize-test', fullPrompt: promptText })}\n`,
+          );
+        }
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text: replyText };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: replyText } };
+        yield { type: 'usage', usage: { inputTokens: 16, outputTokens: 16 } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
+
       const reasoning = `Processing request for ${handle} inside room.`;
       const text = promptText.includes('self-mention-test')
         ? `Mock reply from @${handle} (self mention check): done.`

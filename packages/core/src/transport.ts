@@ -20,6 +20,7 @@ import {
   formatEndpoint,
   isPeerId,
   isRecord,
+  isSha256Hex,
   noopLogger,
   normalizeRemoteIp,
   parseChallengeId,
@@ -47,6 +48,7 @@ export interface HttpPeerHandlers {
   readonly onRoomInviteComplete: (req: ReturnType<typeof parseRoomInviteCompleteRequest> & object, fallbackEndpoint: string) => unknown;
   readonly onRoomKnockStatus: (req: ReturnType<typeof parseRoomKnockStatusRequest> & object) => Promise<unknown>;
   readonly onTailnetMatch: (req: ReturnType<typeof parseTailnetMatchRequest> & object, remoteIp: string, remotePort: number) => Promise<unknown>;
+  readonly onBlobDownload?: (req: IncomingMessage, res: ServerResponse, params: { readonly sha256: string; readonly roomId: string }) => Promise<void>;
   readonly onWsAuthenticated: (auth: PeerConnectionAuth) => void;
   readonly onWsDisconnected: (auth: PeerConnectionAuth) => void;
   readonly onWsFrame: (auth: PeerConnectionAuth, frame: WsFrame) => void;
@@ -1141,8 +1143,30 @@ export class PeerTransport {
         return;
       }
 
+      if (req.method === 'GET' && url.pathname.startsWith('/tailagent-peer/blob/')) {
+        if (!this.handlers.onBlobDownload) {
+          sendJson(res, 404, { error: 'NOT_FOUND', message: 'Blob download endpoint unavailable' });
+          return;
+        }
+        const rawTarget = (req.url ?? '/').split('?', 1)[0] ?? '';
+        const rawSegment = rawTarget.slice('/tailagent-peer/blob/'.length);
+        if (!isSha256Hex(rawSegment)) {
+          throw new TailAgentError('INVALID_SHA256', 'Invalid blob sha256 digest', 400);
+        }
+        const roomId = url.searchParams.get('roomId') ?? '';
+        await this.handlers.onBlobDownload(req, res, { sha256: rawSegment, roomId });
+        return;
+      }
+
       sendJson(res, 404, { error: 'NOT_FOUND', message: 'Unknown peer endpoint' });
     } catch (err) {
+      if (res.headersSent) {
+        this.logger.warn('Peer HTTP request failed after headers sent', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        res.destroy();
+        return;
+      }
       if (err instanceof TailAgentError) {
         sendJson(res, err.statusCode, { error: err.code, message: err.message });
         return;

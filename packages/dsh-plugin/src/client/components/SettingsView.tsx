@@ -189,34 +189,37 @@ export function SettingsView({
         <div className="ta-subpage-header">
           <div>
             <h1 className="ta-subpage-title">{t('settings.title')}</h1>
-            <p className="ta-subpage-subtitle">{t('settings.subtitle')}</p>
           </div>
-          <div className="ta-chip-row">
-            <Tag tone={connectionStatus === 'live' ? 'success' : 'warning'}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <StateDot state={connDotState} size={6} />
+          <div className="ta-status-strip">
+            <span className="ta-status-strip-item">
+              <StateDot state={connDotState} size={6} />
+              <span>
                 {connectionStatus === 'live'
                   ? t('status.live')
                   : connectionStatus === 'connecting'
                     ? t('status.connecting')
                     : t('status.reconnecting')}
               </span>
-            </Tag>
+            </span>
             {snapshot && (
-              <Tag tone={snapshot.tailnet.available ? 'info' : 'neutral'}>
-                {snapshot.tailnet.available
-                  ? t('status.tailnetReady')
-                  : formatTemplate(t('status.tailnetState'), { state: snapshot.tailnet.backendState })}
-              </Tag>
-            )}
-            {snapshot && (
-              <span data-testid="ta-lan-stealth-badge">
-                <Tag tone={lanStealth ? 'neutral' : 'warning'}>
+              <>
+                <span className="ta-status-strip-sep" aria-hidden="true">·</span>
+                <span className="ta-status-strip-item">
+                  {snapshot.tailnet.available
+                    ? t('status.tailnetReady')
+                    : formatTemplate(t('status.tailnetState'), { state: snapshot.tailnet.backendState })}
+                </span>
+                <span className="ta-status-strip-sep" aria-hidden="true">·</span>
+                <span className="ta-status-strip-item" data-testid="ta-lan-stealth-badge">
                   {lanStealth
                     ? t('status.lanStealth')
-                    : formatTemplate(t('status.lanInviteOpen'), { time: formatDurationMMSS(inviteSecsLeft) })}
-                </Tag>
-              </span>
+                    : (
+                      <Tag tone="warning">
+                        {formatTemplate(t('status.lanInviteOpen'), { time: formatDurationMMSS(inviteSecsLeft) })}
+                      </Tag>
+                    )}
+                </span>
+              </>
             )}
           </div>
         </div>
@@ -244,10 +247,10 @@ export function SettingsView({
           </div>
           <div className="ta-card-footer-row">
             <span className="ta-mono-muted">
-              {snapshot ? `${snapshot.self.peerId} · :${snapshot.self.peerPort} · v${snapshot.self.pluginVersion ?? '0.8.0'}` : ''}
+              {snapshot ? `${snapshot.self.peerId} · :${snapshot.self.peerPort} · v${snapshot.self.pluginVersion ?? '0.8.1'}` : ''}
             </span>
             <Button
-              variant="primary"
+              variant="outline"
               size="sm"
               disabled={savingProfile || !displayName.trim() || !agentHandle.trim()}
               onClick={() => void handleSaveIdentity()}
@@ -260,7 +263,6 @@ export function SettingsView({
         {/* 2. Permissions & Model Defaults */}
         <section className="ta-card">
           <div className="ta-card-title">{t('settings.defaultsTitle')}</div>
-          <p className="ta-card-desc">{t('settings.defaultsDesc')}</p>
 
           <div className="ta-field">
             <label className="ta-field-label" htmlFor="ta-set-ws-root">{t('settings.workspaceRootLabel')}</label>
@@ -557,12 +559,9 @@ export function SettingsView({
                     <div className="ta-playbook-row-head">
                       <strong>{pb.name}</strong>
                       <span className="ta-mono-muted">{pb.category}</span>
-                      <div className="ta-chip-row" style={{ marginLeft: 'auto' }}>
-                        <Tag tone={pb.classification.mutationMode === 'read-only' ? 'info' : 'warning'}>
-                          {pb.classification.mutationMode}
-                        </Tag>
-                        <Tag tone="neutral">{pb.classification.workspacePolicy}</Tag>
-                      </div>
+                      <span className="ta-mono-muted" style={{ marginLeft: 'auto' }}>
+                        {pb.classification.mutationMode} · {pb.classification.workspacePolicy}
+                      </span>
                     </div>
                     <div className="ta-playbook-row-desc">{pb.title} — {pb.summary}</div>
                   </div>

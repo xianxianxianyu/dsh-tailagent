@@ -136,36 +136,36 @@ function taskStatusMeta(
 function cardStatusDescriptor(
   entry: TaskBoardEntry,
   t: (key: TailAgentLocaleKey) => string,
-): { readonly label: string; readonly toneClass: string } {
+): { readonly label: string; readonly toneClass: string; readonly dotClass: string; readonly emphasize: boolean } {
   if (entry.needsYouReason === 'approval') {
-    return { label: t('task.cardStatusNeedsYou'), toneClass: 'ta-status-amber' };
+    return { label: t('task.cardStatusNeedsYou'), toneClass: 'ta-status-amber', dotClass: 'ta-dot-amber', emphasize: true };
   }
   if (entry.needsYouReason === 'blocked') {
-    return { label: t('task.cardStatusBlocked'), toneClass: 'ta-status-amber' };
+    return { label: t('task.cardStatusBlocked'), toneClass: 'ta-status-amber', dotClass: 'ta-dot-amber', emphasize: true };
   }
   if (entry.needsYouReason === 'ready_to_merge') {
-    return { label: t('task.cardStatusReady'), toneClass: 'ta-status-green' };
+    return { label: t('task.cardStatusReady'), toneClass: 'ta-status-green', dotClass: 'ta-dot-green', emphasize: true };
   }
   if (entry.needsYouReason === 'draft') {
-    return { label: t('task.cardStatusDraft'), toneClass: 'ta-status-muted' };
+    return { label: t('task.cardStatusDraft'), toneClass: 'ta-status-muted', dotClass: 'ta-dot-muted', emphasize: false };
   }
   const status = entry.task.status;
   if (isTaskActivelyWorking(status)) {
-    return { label: t('task.cardStatusWorking'), toneClass: 'ta-status-blue' };
+    return { label: t('task.cardStatusWorking'), toneClass: 'ta-status-muted', dotClass: 'ta-dot-blue', emphasize: false };
   }
   if (status === 'queued') {
-    return { label: t('task.cardStatusQueued'), toneClass: 'ta-status-blue' };
+    return { label: t('task.cardStatusQueued'), toneClass: 'ta-status-muted', dotClass: 'ta-dot-blue', emphasize: false };
   }
   if (status === 'completed' || status === 'merged') {
-    return { label: t('task.cardStatusDone'), toneClass: 'ta-status-green' };
+    return { label: t('task.cardStatusDone'), toneClass: 'ta-status-muted', dotClass: 'ta-dot-green', emphasize: false };
   }
   if (status === 'failed') {
-    return { label: t('task.cardStatusFailed'), toneClass: 'ta-status-red' };
+    return { label: t('task.cardStatusFailed'), toneClass: 'ta-status-red', dotClass: 'ta-dot-red', emphasize: true };
   }
   if (status === 'stopped') {
-    return { label: t('task.cardStatusStopped'), toneClass: 'ta-status-amber' };
+    return { label: t('task.cardStatusStopped'), toneClass: 'ta-status-amber', dotClass: 'ta-dot-amber', emphasize: true };
   }
-  return { label: t('task.cardStatusCancelled'), toneClass: 'ta-status-muted' };
+  return { label: t('task.cardStatusCancelled'), toneClass: 'ta-status-muted', dotClass: 'ta-dot-muted', emphasize: false };
 }
 
 function cardLiveHeadline(
@@ -681,8 +681,9 @@ export function TaskSpecPanel({
         >
           <div className="ta-inflight-card-title-row">
             <span className="ta-inflight-card-title">{task.title}</span>
-            <span className={`ta-inflight-card-status ${statusDesc.toneClass}`}>
-              {statusDesc.label}
+            <span className={`ta-inflight-card-status ${statusDesc.toneClass}${statusDesc.emphasize ? ' ta-status-strong' : ''}`}>
+              <span className={`ta-card-status-dot ${statusDesc.dotClass}`} aria-hidden="true" />
+              <span>{statusDesc.label}</span>
             </span>
           </div>
           {headline && <div className="ta-inflight-card-summary">{headline}</div>}
@@ -755,7 +756,7 @@ export function TaskSpecPanel({
             {needsYouReason === 'draft' && !isGuest && room.closedAt === null && (
               <button
                 type="button"
-                className="ta-card-action-btn ta-card-action-btn-accent"
+                className="ta-card-action-btn"
                 data-testid={`ta-card-confirm-${task.taskId}`}
                 disabled={submitting || !hasWorkspace}
                 onClick={() => void handleQuickConfirmCard(task).catch(() => {})}
@@ -936,8 +937,9 @@ export function TaskSpecPanel({
             <>
               {board.needsYou.length > 0 && (
                 <section className="ta-board-section ta-board-section-needs-you" data-testid="ta-bucket-needs-you">
-                  <div className="ta-board-section-head ta-board-section-head-warm">
-                    {formatTemplate(t('task.bucketNeedsYou'), { count: board.needsYou.length })}
+                  <div className="ta-board-section-head">
+                    <span className="ta-board-dot-warm" aria-hidden="true" />
+                    <span>{formatTemplate(t('task.bucketNeedsYou'), { count: board.needsYou.length })}</span>
                   </div>
                   <div className="ta-inflight-stack">
                     {board.needsYou.map((entry) => renderBoardCard(entry, true))}
@@ -1026,18 +1028,20 @@ export function TaskSpecPanel({
                 {selectedTask.statusSummary}
               </div>
             )}
-            <div className="ta-chip-row">
+            <div className="ta-task-meta-line">
               {(() => {
                 const meta = taskStatusMeta(selectedTask.status, t);
-                return <Tag tone={meta.tone}>{meta.label}</Tag>;
+                return (meta.tone === 'warning' || meta.tone === 'danger')
+                  ? <Tag tone={meta.tone}>{meta.label}</Tag>
+                  : <span className="ta-mono-muted">{meta.label}</span>;
               })()}
-              <Tag tone="info">{selectedTask.playbookName}</Tag>
+              <span className="ta-mono-muted">· {selectedTask.playbookName}</span>
               {boundWorkspace && (
-                <Tag tone={boundWorkspace.workspace.kind === 'main' ? 'neutral' : 'warning'}>
-                  {boundWorkspace.workspace.kind} · {boundWorkspace.workspace.branch ?? 'detached'}
-                </Tag>
+                <span className="ta-mono-muted">
+                  · {boundWorkspace.workspace.kind} ({boundWorkspace.workspace.branch ?? 'detached'})
+                </span>
               )}
-              {selectedTask.headSha && <Tag tone="neutral">{selectedTask.headSha.slice(0, 7)}</Tag>}
+              {selectedTask.headSha && <span className="ta-mono-muted">· {selectedTask.headSha.slice(0, 7)}</span>}
               {selectedTask.reviewVerdict && (
                 <Tag tone={selectedTask.reviewVerdict === 'approved' ? 'success' : 'danger'}>
                   {selectedTask.blindReviewVerified ? `${selectedTask.reviewVerdict} (blind)` : selectedTask.reviewVerdict}
