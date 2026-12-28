@@ -57,6 +57,8 @@ import type {
   RoomKnockRecord,
   RoomMember,
   RoomMessage,
+  RoomWakeEpochRecord,
+  RoomWakeRotationReason,
   RoomWorkspaceBinding,
   RoomWorkspaceBindingView,
   TailAgentEvent,
@@ -135,6 +137,8 @@ export type {
   RoomKnockRecord,
   RoomMember,
   RoomMessage,
+  RoomWakeEpochRecord,
+  RoomWakeRotationReason,
   RoomWorkspaceBinding,
   RoomWorkspaceBindingView,
   TailAgentEvent,
@@ -153,6 +157,21 @@ export type {
   WorkspaceRecord,
   WorkspaceStatus,
 };
+
+/** Mirrors `packages/core/src/types.ts` so the browser bundle stays free of `@tailagent/core` runtime imports. */
+export function formatRoomWakeSessionId(roomId: string, epoch: number): string {
+  const safeEpoch = Number.isInteger(epoch) && epoch >= 1 ? epoch : 1;
+  return `tailagent-${roomId}-e${safeEpoch}`;
+}
+
+export const DEFAULT_WAKE_EPOCH_TOKEN_BUDGET = 120_000;
+
+export interface ForkRoomToLocalResult {
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly forkedFromEpoch: number;
+  readonly messageCount: number;
+}
 
 /** Exact owner-authenticated routes registered via `@deepseek-ai/dsh-client-connection`. */
 export const TAILAGENT_RPC_PATH = '/api/tailagent.rpc';
@@ -525,6 +544,22 @@ export interface TailAgentRpcMap {
   handRunnersList: {
     input: Record<string, never>;
     output: readonly string[];
+  };
+  'tailagent.room.resetContext': {
+    input: { readonly roomId: string };
+    output: RoomWakeEpochRecord;
+  };
+  roomResetContext: {
+    input: { readonly roomId: string };
+    output: RoomWakeEpochRecord;
+  };
+  'tailagent.room.forkToLocal': {
+    input: { readonly roomId: string };
+    output: ForkRoomToLocalResult;
+  };
+  roomForkToLocal: {
+    input: { readonly roomId: string };
+    output: ForkRoomToLocalResult;
   };
 }
 

@@ -1272,15 +1272,41 @@ export interface AgentStatusEvent {
   readonly trace?: AgentExecutionTrace;
 }
 
+export type RoomWakeRotationReason =
+  | 'initial'
+  | 'manual_reset'
+  | 'idle_rotate'
+  | 'token_budget'
+  | 'lock_conflict_heal';
+
+export interface RoomWakeEpochRecord {
+  readonly roomId: RoomId;
+  readonly epoch: number;
+  readonly sessionId: string;
+  readonly lastCursorSeq: number;
+  readonly rotatedAt: number;
+  readonly lastWakeAt: number | null;
+  readonly surfaceTokens: number;
+  readonly summary: string | null;
+  readonly rotationReason: RoomWakeRotationReason | string | null;
+}
+
+export function formatRoomWakeSessionId(roomId: RoomId, epoch: number): string {
+  const safeEpoch = Number.isInteger(epoch) && epoch >= 1 ? epoch : 1;
+  return `tailagent-${roomId}-e${safeEpoch}`;
+}
+
 export type TailAgentEvent =
   | { readonly type: 'self.updated'; readonly self: PublicNodeInfo }
   | { readonly type: 'discovery.updated'; readonly discovered: readonly DiscoveredPeer[] }
   | { readonly type: 'peer.matched'; readonly peer: MatchedPeer }
   | { readonly type: 'peer.pending'; readonly request: PendingMatchRequest }
   | { readonly type: 'peer.connection'; readonly peerId: PeerId; readonly connected: boolean }
-  | { readonly type: 'peer.dismatched'; readonly peerId: PeerId; readonly remote: boolean }
+  | { readonly type: 'peer.dismatched'; readonly peerId: PeerId; readonly remote: boolean; readonly affectedRoomIds?: readonly RoomId[] }
   | { readonly type: 'pairing.code'; readonly codes: readonly PairingCodeRecord[] }
   | { readonly type: 'room.updated'; readonly room: Room }
+  | { readonly type: 'room.closed'; readonly roomId: RoomId; readonly reason: string }
+  | { readonly type: 'room.context_updated'; readonly roomId: RoomId; readonly context: RoomWakeEpochRecord }
   | { readonly type: 'room.message'; readonly message: RoomMessage }
   | { readonly type: 'room.circuit_breaker'; readonly roomId: RoomId; readonly chainId: ChainId; readonly hop: number; readonly maxHops: number }
   | { readonly type: 'invite.updated'; readonly invites: readonly RoomInviteRecord[]; readonly lanStealth: boolean }
@@ -1321,6 +1347,7 @@ export interface TailAgentStateSnapshot {
   readonly roomGuests: readonly RoomGrantRecord[];
   readonly agentStatuses: readonly AgentStatusEvent[];
   readonly rooms: readonly Room[];
+  readonly roomWakeEpochs: Readonly<Record<string, RoomWakeEpochRecord>>;
   readonly nodeSettings: NodeAgentSettings;
   readonly projects: readonly ProjectRecord[];
   readonly workspaces: readonly WorkspaceRecord[];

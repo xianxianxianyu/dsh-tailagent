@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { zstdDecompressSync } from 'node:zlib';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -536,12 +537,60 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
       5000,
     );
 
-    // 8a. Verify Node B's persisted session projection cache records agentPreset: 'standard' (NOT null).
-    const projCachePath = join(homeB, 'storages', 'session_projcache', 'sessions', `tailagent-${roomId}.json`);
+function findDirRecursive(root, dirName) {
+  if (!existsSync(root)) return null;
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const full = join(root, entry.name);
+    if (entry.name === dirName) return full;
+    const hit = findDirRecursive(full, dirName);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function readDshSessionHeader(sessionDir) {
+  const files = readdirSync(sessionDir);
+  const logFile = files.find((f) => /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/.test(f));
+  if (!logFile) {
+    throw new Error(`No session JSONL log found in ${sessionDir}: ${files.join(', ')}`);
+  }
+  const fullPath = join(sessionDir, logFile);
+  const rawBuf = readFileSync(fullPath);
+  const text = logFile.endsWith('.zstd')
+    ? zstdDecompressSync(rawBuf).toString('utf8')
+    : rawBuf.toString('utf8');
+  return JSON.parse(text.split('\n', 1)[0]);
+}
+
+function isSessionLockHeld(sessionDir) {
+  const lockPath = join(sessionDir, 'session.lock');
+  if (!existsSync(lockPath)) return false;
+  try {
+    execFileSync(
+      'python3',
+      ['-c', 'import fcntl, sys; f=open(sys.argv[1], "r+"); fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); f.close()', lockPath],
+      { stdio: 'pipe' },
+    );
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+    // 8a. Verify Node B's persisted session projection cache records agentPreset: 'standard' (NOT null)
+    // and its epoch-1 JSONL session header carries origin: "side" (hidden from sidebar & search).
+    const wakeSessionIdE1 = `tailagent-${roomId}-e1`;
+    const projCachePath = join(homeB, 'storages', 'session_projcache', 'sessions', `${wakeSessionIdE1}.json`);
     if (existsSync(projCachePath)) {
       const projRaw = readFileSync(projCachePath, 'utf8');
       assert.match(projRaw, /"agentPreset":\{"ver":\d+,"seq":-?\d+,"val":"standard"\}/, 'Session projcache must record agentPreset=standard');
     }
+    const e1SessionDir = findDirRecursive(join(homeB, 'sessions'), wakeSessionIdE1);
+    assert.ok(e1SessionDir, `Expected persisted session dir for ${wakeSessionIdE1} under ${join(homeB, 'sessions')}`);
+    const e1Header = readDshSessionHeader(e1SessionDir);
+    const e1Origin = e1Header.origin ?? e1Header.header?.origin;
+    assert.equal(e1Origin, 'side', `Expected origin='side' in ${e1SessionDir}; got header=${JSON.stringify(e1Header)}`);
 
     // 8b. Multi-step tool trace persistence check.
     await nodeA.rpc('sendMessage', { roomId, content: '@node-b tool-trace-test' });
@@ -1261,6 +1310,34 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
     assert.ok(matEntry.fullPrompt.includes(matTxtPath), `Expected TXT path in wake prompt: ${matEntry.fullPrompt}`);
     assert.deepEqual(readFileSync(matPngPath), samplePng);
     assert.deepEqual(readFileSync(matTxtPath), sampleTxt);
+
+    // 9f. v0.8.2 E2E: forkToLocal creates a non-'side' local DSH session with zero lingering lock,
+    // and resetContext advances epoch e1 -> e2 while keeping all room messages intact and releasing e1's lock.
+    const forkRes = await nodeB.rpc('tailagent.room.forkToLocal', { roomId });
+    assert.equal(forkRes.status, 200, `forkToLocal failed: ${forkRes.text}`);
+    assert.equal(forkRes.json.ok, true);
+    const forked = forkRes.json.data;
+    assert.ok(forked.sessionId.startsWith('session-'), `Expected session-* id, got ${forked.sessionId}`);
+    assert.equal(forked.forkedFromEpoch, 1);
+    const forkedSessionDir = findDirRecursive(join(homeB, 'sessions'), forked.sessionId);
+    assert.ok(forkedSessionDir, `Expected forked session dir ${forked.sessionId} under ${join(homeB, 'sessions')}`);
+    const forkedHeader = readDshSessionHeader(forkedSessionDir);
+    const forkedOrigin = forkedHeader.origin ?? forkedHeader.header?.origin;
+    assert.equal(forkedOrigin, undefined, `Forked local session must NOT have origin='side': ${JSON.stringify(forkedHeader)}`);
+    assert.equal(isSessionLockHeld(forkedSessionDir), false, 'Forked local session must NOT retain an active flock');
+
+    const msgsBeforeReset = (await nodeB.rpc('roomMessages', { roomId })).json.data.length;
+    assert.ok(msgsBeforeReset > 0);
+    const resetRes = await nodeB.rpc('tailagent.room.resetContext', { roomId });
+    assert.equal(resetRes.status, 200, `resetContext failed: ${resetRes.text}`);
+    assert.equal(resetRes.json.ok, true);
+    assert.equal(resetRes.json.data.epoch, 2);
+    assert.equal(resetRes.json.data.sessionId, `tailagent-${roomId}-e2`);
+    assert.equal(resetRes.json.data.surfaceTokens, 0);
+    assert.equal(resetRes.json.data.rotationReason, 'manual_reset');
+    assert.equal(isSessionLockHeld(e1SessionDir), false, 'resetContext must release e1 flock immediately');
+    const msgsAfterReset = (await nodeB.rpc('roomMessages', { roomId })).json.data.length;
+    assert.equal(msgsAfterReset, msgsBeforeReset, 'resetContext must preserve all room messages');
 
     sseAbort.abort();
     await sseLoop;

@@ -1,4 +1,5 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type { Context } from '@deepseek-ai/cordis';
 import { installModelSelection, type AgentHandle, type AgentSetup } from '@deepseek-ai/dsh-agent';
@@ -8,10 +9,12 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { SessionId } from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-tools';
 import {
+  formatRoomWakeSessionId,
   isRecord,
   parseApprovalId,
   SAFE_INLINE_IMAGE_MIME_TYPES,
   sanitizeAgentExecutionTrace,
+  TailAgentError,
   type AgentExecutionTrace,
   type AgentToolApprovalDecision,
   type AgentTraceStatus,
@@ -19,16 +22,25 @@ import {
   type AgentWakeRequest,
   type ApprovalId,
   type MemberId,
+  type Room,
   type RoomAttachment,
   type RoomId,
+  type RoomMessage,
+  type RoomWakeEpochRecord,
   type TailAgentNode,
 } from '@tailagent/core';
-import { WAKE_SESSION_PREFIX } from './tools.ts';
+import { classifySessionResumeError } from './session-errors.ts';
 
 export const DEFAULT_AGENT_PRESET = 'standard';
 export const DEFAULT_WAKE_IDLE_TIMEOUT_MS = 0;
 export const DEFAULT_WAKE_TIMEOUT_MS = 0;
 export const DEFAULT_CANCEL_DRAIN_TIMEOUT_MS = 5_000;
+export const DEFAULT_WAKE_HANDLE_IDLE_DISPOSE_MS = 15 * 60 * 1000;
+export const DEFAULT_WAKE_EPOCH_IDLE_ROTATE_MS = 4 * 60 * 60 * 1000;
+export const DEFAULT_WAKE_EPOCH_TOKEN_BUDGET = 120_000;
+const MAX_CARRYOVER_MESSAGES = 12;
+const MAX_SUMMARY_MESSAGES = 8;
+const MAX_SUMMARY_CHARS = 1_000;
 const TRACE_EMIT_THROTTLE_MS = 200;
 const MAX_ERROR_NOTICE_CHARS = 200;
 const MAX_REASONING_BUFFER_CHARS = 1_200;
@@ -189,6 +201,20 @@ export type RoomWakeLifecycleState =
       readonly reason: 'human-takeover' | 'user-stop' | 'idle-timeout' | 'max-timeout' | 'dispose';
     };
 
+export interface ForkRoomToLocalResult {
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly forkedFromEpoch: number;
+  readonly messageCount: number;
+}
+
+export interface EpochCarryoverContext {
+  readonly epoch: number;
+  readonly reason: string;
+  readonly summary?: string | null;
+  readonly recentMessages: readonly RoomMessage[];
+}
+
 export interface DshAgentWakeBridgeOptions {
   readonly agentPreset?: string;
   readonly mouthProvider?: string;
@@ -197,6 +223,196 @@ export interface DshAgentWakeBridgeOptions {
   readonly wakeIdleTimeoutMs?: number;
   readonly wakeTimeoutMs?: number;
   readonly cancelDrainTimeoutMs?: number;
+  readonly wakeHandleIdleDisposeMs?: number;
+  readonly wakeEpochIdleRotateMs?: number;
+  readonly wakeEpochTokenBudget?: number;
+  readonly now?: () => number;
+}
+
+interface CachedWakeHandle {
+  readonly sessionId: string;
+  readonly epoch: number;
+  readonly handle: AgentHandle;
+  idleTimer: NodeJS.Timeout | null;
+}
+
+interface HandleResolution {
+  readonly handle: AgentHandle;
+  readonly epochRecord: RoomWakeEpochRecord;
+  readonly healedFromLockConflict: boolean;
+}
+
+function resolveMouthSessionCwd(node: TailAgentNode, roomId: RoomId): string {
+  if (typeof node.listRoomWorkspaces !== 'function') {
+    return process.cwd();
+  }
+  try {
+    const bindings = node.listRoomWorkspaces(roomId);
+    const validDirs: string[] = [];
+    for (const binding of bindings) {
+      if (binding.workspace.status === 'removed') continue;
+      const wsPath = binding.workspace.path;
+      if (!wsPath || !existsSync(wsPath)) continue;
+      try {
+        if (statSync(wsPath).isDirectory()) {
+          validDirs.push(realpathSync(wsPath));
+        }
+      } catch {
+        // Ignore unreadable workspace paths.
+      }
+    }
+    const uniqueDirs = [...new Set(validDirs)];
+    if (uniqueDirs.length === 1 && uniqueDirs[0]) {
+      return uniqueDirs[0];
+    }
+  } catch {
+    // Fall back safely when workspace store is unavailable.
+  }
+  return process.cwd();
+}
+
+function buildCarryoverSummary(messages: readonly RoomMessage[]): string | null {
+  const nonSystem = messages.filter((m) => m.senderKind !== 'system' && m.content.trim().length > 0);
+  if (nonSystem.length === 0) return null;
+  const recent = nonSystem.slice(-MAX_SUMMARY_MESSAGES);
+  const lines = recent.map((m) => `[seq=${m.seq}] @${m.senderHandle}: ${truncateText(m.content, 120)}`);
+  const joined = lines.join('\n');
+  return joined.length > MAX_SUMMARY_CHARS ? `${joined.slice(0, MAX_SUMMARY_CHARS - 1)}…` : joined;
+}
+
+function formatEpochRotationLabel(reason: string): string {
+  switch (reason) {
+    case 'lock_conflict_heal':
+      return 'recovered from write-lock conflict';
+    case 'token_budget':
+      return 'auto-rotated on token budget';
+    case 'idle_rotate':
+      return 'auto-rotated after idle gap';
+    case 'manual_reset':
+      return 'manual reset';
+    default:
+      return reason;
+  }
+}
+
+function latestCompletedPrefixBoundary(events: readonly unknown[]): number | undefined {
+  let lastTurnEndSeq: number | undefined;
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const evt = events[i];
+    if (isRecord(evt) && evt.type === 'turn/end' && typeof evt.seq === 'number' && Number.isInteger(evt.seq)) {
+      lastTurnEndSeq = evt.seq;
+      break;
+    }
+  }
+  if (lastTurnEndSeq === undefined) return undefined;
+  let boundary = lastTurnEndSeq;
+  for (let i = boundary + 1; i < events.length; i += 1) {
+    const evt = events[i];
+    if (!isRecord(evt)) break;
+    if (
+      evt.type === 'turn/start' ||
+      (evt.type === 'user/message' && evt.surfaceOp === 'append') ||
+      evt.type === 'agent/inbox/spliced'
+    ) {
+      break;
+    }
+    if (typeof evt.seq === 'number' && Number.isInteger(evt.seq)) {
+      boundary = evt.seq;
+    }
+  }
+  const atEvent = events[boundary];
+  if (!isRecord(atEvent) || atEvent.seq !== boundary) {
+    return undefined;
+  }
+  return boundary;
+}
+
+function formatForkSnapshotText(
+  room: Room,
+  messages: readonly RoomMessage[],
+  epochRecord: RoomWakeEpochRecord,
+): string {
+  const recent = messages.filter((m) => m.senderKind !== 'system').slice(-40);
+  const lines = [
+    `[Forked from TailAgent Room: #${room.name} | id=${room.roomId} | epoch=e${epochRecord.epoch}]`,
+    'This is an independent local DSH session forked from the room. It has full local tools and its own write lock.',
+    'Changes or replies in this session are NOT automatically posted back to the TailAgent room.',
+    '',
+  ];
+  if (recent.length === 0) {
+    lines.push('(No prior room messages yet.)');
+  } else {
+    lines.push('Recent room messages:');
+    for (const msg of recent) {
+      const attSuffix = msg.attachments && msg.attachments.length > 0
+        ? ` [attachments: ${msg.attachments.map((a) => a.name).join(', ')}]`
+        : '';
+      lines.push(`[seq=${msg.seq}] ${msg.senderKind} @${msg.senderHandle}: ${msg.content}${attSuffix}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function isObserveNotFoundError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if ((err as { code?: unknown }).code === 'SESSION_QUERY_SESSION_NOT_FOUND') return true;
+  return classifySessionResumeError(err) === 'not_found';
+}
+
+function readSessionSurfaceTokens(
+  ctx: Context,
+  session: unknown,
+  fallbackPreviousTokens: number,
+  approxDeltaChars: number,
+): number {
+  const meter = (ctx as unknown as { get(name: string): unknown }).get('tokenMeter') as
+    | {
+        measure?: (s: unknown) => { readonly totalTokens?: number; readonly surfaceTokens?: number } | undefined;
+        contextPressure?: (s: unknown) => { readonly pressureTokens?: number } | undefined;
+      }
+    | undefined;
+  if (meter && session) {
+    if (typeof meter.measure === 'function') {
+      try {
+        const measured = meter.measure(session);
+        if (measured) {
+          if (typeof measured.surfaceTokens === 'number' && Number.isFinite(measured.surfaceTokens) && measured.surfaceTokens > 0) {
+            return Math.floor(measured.surfaceTokens);
+          }
+          if (typeof measured.totalTokens === 'number' && Number.isFinite(measured.totalTokens) && measured.totalTokens > 0) {
+            return Math.floor(measured.totalTokens);
+          }
+        }
+      } catch {
+        // Fall through to contextPressure or heuristic estimate.
+      }
+    }
+    if (typeof meter.contextPressure === 'function') {
+      try {
+        const pressure = meter.contextPressure(session);
+        if (typeof pressure?.pressureTokens === 'number' && Number.isFinite(pressure.pressureTokens) && pressure.pressureTokens > 0) {
+          return Math.floor(pressure.pressureTokens);
+        }
+      } catch {
+        // Fall through to heuristic estimate.
+      }
+    }
+  }
+  return Math.max(0, Math.floor(fallbackPreviousTokens + Math.ceil(Math.max(0, approxDeltaChars) / 4)));
+}
+
+function fallbackWakeEpochRecord(roomId: RoomId, nowMs: number): RoomWakeEpochRecord {
+  return {
+    roomId,
+    epoch: 1,
+    sessionId: formatRoomWakeSessionId(roomId, 1),
+    lastCursorSeq: 0,
+    rotatedAt: nowMs,
+    lastWakeAt: null,
+    surfaceTokens: 0,
+    summary: null,
+    rotationReason: null,
+  };
 }
 
 type CancelReason = 'human-takeover' | 'user-stop' | 'idle-timeout' | 'max-timeout' | 'dispose';
@@ -267,6 +483,7 @@ export function formatWakePrompt(
       readonly isDefault: boolean;
     }[];
     readonly materializedAttachments?: readonly MaterializedWakeAttachment[];
+    readonly epochCarryover?: EpochCarryoverContext;
   },
 ): string {
   const selfHandle = request.targetAgent.handle;
@@ -275,6 +492,7 @@ export function formatWakePrompt(
     .map((m) => `@${m.handle}${m.memberId === request.targetAgent.memberId ? ' (you)' : ''}`)
     .join(', ');
 
+  const deltaIds = new Set(request.deltaMessages.map((m) => m.messageId));
   const lines = request.deltaMessages.map((msg) => {
     const tag = msg.senderKind === 'system' ? 'system' : `${msg.senderKind} @${msg.senderHandle}`;
     const attSuffix = msg.attachments && msg.attachments.length > 0
@@ -282,6 +500,27 @@ export function formatWakePrompt(
       : '';
     return `[seq=${msg.seq} hop=${msg.hop}/${msg.maxHops}] ${tag}: ${msg.content}${attSuffix}`;
   });
+
+  const carryoverLines: string[] = [];
+  if (context?.epochCarryover) {
+    const { epoch, reason, summary, recentMessages } = context.epochCarryover;
+    const extraRecent = recentMessages.filter((m) => m.senderKind !== 'system' && !deltaIds.has(m.messageId));
+    if ((summary && summary.trim()) || extraRecent.length > 0) {
+      carryoverLines.push('', `[Local session epoch e${epoch} — recent room context (${formatEpochRotationLabel(reason)})]`);
+      if (summary && summary.trim()) {
+        carryoverLines.push(summary.trim());
+      }
+      if (extraRecent.length > 0) {
+        carryoverLines.push('Recent room history:');
+        for (const msg of extraRecent.slice(-MAX_CARRYOVER_MESSAGES)) {
+          const attSuffix = msg.attachments && msg.attachments.length > 0
+            ? ` [attachments: ${msg.attachments.map((a) => a.name).join(', ')}]`
+            : '';
+          carryoverLines.push(`[seq=${msg.seq}] ${msg.senderKind} @${msg.senderHandle}: ${msg.content}${attSuffix}`);
+        }
+      }
+    }
+  }
 
   const wsLines: string[] = [];
   if (context?.boundWorkspaces && context.boundWorkspaces.length > 0) {
@@ -312,6 +551,7 @@ export function formatWakePrompt(
     `You are @${selfHandle} (Agent).`,
     `Agents in room: ${agents}`,
     ...wsLines,
+    ...carryoverLines,
     'Unread delta messages since your last turn:',
     ...lines,
     ...attachmentLines,
@@ -370,8 +610,12 @@ export class DshAgentWakeBridge {
   private readonly wakeIdleTimeoutMs: number;
   private readonly wakeTimeoutMs: number;
   private readonly cancelDrainTimeoutMs: number;
-  private readonly handles = new Map<RoomId, AgentHandle>();
-  private readonly creating = new Map<RoomId, Promise<AgentHandle>>();
+  private readonly wakeHandleIdleDisposeMs: number;
+  private readonly wakeEpochIdleRotateMs: number;
+  private readonly wakeEpochTokenBudget: number;
+  private readonly now: () => number;
+  private readonly handles = new Map<RoomId, CachedWakeHandle>();
+  private readonly creating = new Map<RoomId, Promise<HandleResolution>>();
   private readonly roomStates = new Map<RoomId, RoomWakeLifecycleState>();
   private readonly activeTurnsByRoom = new Map<RoomId, ActiveTurnControl>();
   private readonly activeTurnsBySession = new Map<string, ActiveTurnControl>();
@@ -379,6 +623,7 @@ export class DshAgentWakeBridge {
   private readonly claimedApprovalEvents = new WeakSet<object>();
   private readonly approvalDisposers: (() => void)[] = [];
   private readonly activeTurns = new Set<Promise<void>>();
+  private unsubscribeNodeEvents: (() => void) | null = null;
   private disposed = false;
 
   constructor(
@@ -393,6 +638,10 @@ export class DshAgentWakeBridge {
       this.wakeIdleTimeoutMs = optionsOrTimeout;
       this.wakeTimeoutMs = optionsOrTimeout;
       this.cancelDrainTimeoutMs = DEFAULT_CANCEL_DRAIN_TIMEOUT_MS;
+      this.wakeHandleIdleDisposeMs = DEFAULT_WAKE_HANDLE_IDLE_DISPOSE_MS;
+      this.wakeEpochIdleRotateMs = DEFAULT_WAKE_EPOCH_IDLE_ROTATE_MS;
+      this.wakeEpochTokenBudget = DEFAULT_WAKE_EPOCH_TOKEN_BUDGET;
+      this.now = Date.now;
     } else {
       const opts = optionsOrTimeout ?? {};
       this.agentPreset = opts.agentPreset?.trim() || DEFAULT_AGENT_PRESET;
@@ -402,8 +651,85 @@ export class DshAgentWakeBridge {
       this.wakeIdleTimeoutMs = opts.wakeIdleTimeoutMs ?? DEFAULT_WAKE_IDLE_TIMEOUT_MS;
       this.wakeTimeoutMs = opts.wakeTimeoutMs ?? DEFAULT_WAKE_TIMEOUT_MS;
       this.cancelDrainTimeoutMs = opts.cancelDrainTimeoutMs ?? DEFAULT_CANCEL_DRAIN_TIMEOUT_MS;
+      this.wakeHandleIdleDisposeMs = opts.wakeHandleIdleDisposeMs ?? DEFAULT_WAKE_HANDLE_IDLE_DISPOSE_MS;
+      this.wakeEpochIdleRotateMs = opts.wakeEpochIdleRotateMs ?? DEFAULT_WAKE_EPOCH_IDLE_ROTATE_MS;
+      this.wakeEpochTokenBudget = opts.wakeEpochTokenBudget ?? DEFAULT_WAKE_EPOCH_TOKEN_BUDGET;
+      this.now = opts.now ?? Date.now;
     }
     this.registerApprovalListener(this.ctx);
+    this.subscribeNodeLifecycle();
+  }
+
+  private subscribeNodeLifecycle(): void {
+    if (typeof this.node.subscribe !== 'function') return;
+    this.unsubscribeNodeEvents = this.node.subscribe((event) => {
+      if (this.disposed) return;
+      if (event.type === 'room.closed') {
+        this.activeTurnsByRoom.get(event.roomId)?.disposeCancel();
+        void this.disposeRoomHandle(event.roomId, 'room_closed');
+        return;
+      }
+      if (event.type === 'room.updated' && event.room.closedAt !== null) {
+        this.activeTurnsByRoom.get(event.room.roomId)?.disposeCancel();
+        void this.disposeRoomHandle(event.room.roomId, 'room_closed');
+        return;
+      }
+      if (event.type === 'peer.dismatched') {
+        const targets = new Set<RoomId>(event.affectedRoomIds ?? []);
+        const currentRooms = this.node.listRooms();
+        const byId = new Map(currentRooms.map((r) => [r.roomId, r]));
+        for (const cachedRoomId of this.handles.keys()) {
+          const room = byId.get(cachedRoomId);
+          if (!room || room.ownerPeerId === event.peerId) {
+            targets.add(cachedRoomId);
+          }
+        }
+        for (const roomId of targets) {
+          this.activeTurnsByRoom.get(roomId)?.disposeCancel();
+          void this.disposeRoomHandle(roomId, 'peer_dismatched');
+        }
+      }
+    });
+  }
+
+  private clearIdleDisposeTimer(entry: CachedWakeHandle): void {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+  }
+
+  private scheduleIdleDispose(roomId: RoomId): void {
+    if (this.disposed || this.wakeHandleIdleDisposeMs <= 0) return;
+    if (this.activeTurnsByRoom.has(roomId)) return;
+    const entry = this.handles.get(roomId);
+    if (!entry) return;
+    this.clearIdleDisposeTimer(entry);
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = null;
+      if (this.disposed || this.activeTurnsByRoom.has(roomId)) return;
+      if (this.handles.get(roomId) !== entry) return;
+      void this.disposeRoomHandle(roomId, 'idle_dispose');
+    }, this.wakeHandleIdleDisposeMs);
+    entry.idleTimer.unref();
+  }
+
+  async disposeRoomHandle(roomId: RoomId, reason: string): Promise<void> {
+    const inflight = this.creating.get(roomId);
+    if (inflight) {
+      await inflight.catch(() => {});
+    }
+    const entry = this.handles.get(roomId);
+    if (!entry) return;
+    this.handles.delete(roomId);
+    this.clearIdleDisposeTimer(entry);
+    this.ctx.logger.debug('TailAgent disposing cached wake handle', {
+      roomId,
+      sessionId: entry.sessionId,
+      epoch: entry.epoch,
+      reason,
+    });
+    await entry.handle.dispose().catch(() => {});
   }
 
   private registerApprovalListener(scopeCtx: Context): void {
@@ -616,7 +942,47 @@ export class DshAgentWakeBridge {
 
     let registeredSessionId: string | null = null;
     try {
-      const handle = await this.getOrCreateHandle(roomId);
+      let epochRecord = typeof this.node.getRoomWakeEpoch === 'function'
+        ? this.node.getRoomWakeEpoch(roomId)
+        : fallbackWakeEpochRecord(roomId, this.now());
+
+      let needsEpochBackfill = false;
+      const hasPriorEpochActivity = epochRecord.lastWakeAt !== null || epochRecord.surfaceTokens > 0;
+      if (hasPriorEpochActivity && typeof this.node.advanceRoomWakeEpoch === 'function') {
+        const budgetExceeded = this.wakeEpochTokenBudget > 0 && epochRecord.surfaceTokens > this.wakeEpochTokenBudget;
+        const idleExceeded =
+          this.wakeEpochIdleRotateMs > 0 &&
+          epochRecord.lastWakeAt !== null &&
+          (this.now() - epochRecord.lastWakeAt) > this.wakeEpochIdleRotateMs;
+        if (budgetExceeded || idleExceeded) {
+          const rotationReason = budgetExceeded ? 'token_budget' : 'idle_rotate';
+          const recentMsgs = this.safeGetRecentRoomMessages(roomId);
+          const summary = buildCarryoverSummary(
+            recentMsgs.filter((m) => m.seq < request.triggerMessage.seq),
+          );
+          await this.disposeRoomHandle(roomId, rotationReason);
+          epochRecord = this.node.advanceRoomWakeEpoch(roomId, {
+            reason: rotationReason,
+            summary,
+            cursorSeq: Math.max(epochRecord.lastCursorSeq, Math.max(0, request.triggerMessage.seq - 1)),
+          });
+          needsEpochBackfill = true;
+        }
+      } else if (
+        epochRecord.lastWakeAt === null &&
+        epochRecord.epoch > 1 &&
+        epochRecord.rotationReason !== 'manual_reset' &&
+        Boolean(epochRecord.summary)
+      ) {
+        needsEpochBackfill = true;
+      }
+
+      const resolvedHandle = await this.getOrCreateHandle(roomId, epochRecord, request.triggerMessage.seq);
+      const handle = resolvedHandle.handle;
+      epochRecord = resolvedHandle.epochRecord;
+      if (resolvedHandle.healedFromLockConflict) {
+        needsEpochBackfill = true;
+      }
       if (this.disposed || request.signal.aborted) {
         if (isUserStopReason(request.signal.reason)) {
           const nowMs = Date.now();
@@ -689,12 +1055,26 @@ export class DshAgentWakeBridge {
         }
       }
 
+      let epochCarryover: EpochCarryoverContext | undefined;
+      if (needsEpochBackfill && epochRecord.rotationReason !== 'manual_reset') {
+        const recentMessages = this.safeGetRecentRoomMessages(roomId).filter(
+          (m) => m.senderKind !== 'system' && m.seq <= request.triggerMessage.seq,
+        );
+        epochCarryover = {
+          epoch: epochRecord.epoch,
+          reason: epochRecord.rotationReason ?? 'rotated',
+          summary: epochRecord.summary,
+          recentMessages,
+        };
+      }
+
       const promptText = formatWakePrompt(
         request,
-        boundWorkspaces || materializedAttachments.length > 0
+        boundWorkspaces || materializedAttachments.length > 0 || epochCarryover
           ? {
               ...(boundWorkspaces ? { boundWorkspaces } : {}),
               ...(materializedAttachments.length > 0 ? { materializedAttachments } : {}),
+              ...(epochCarryover ? { epochCarryover } : {}),
             }
           : undefined,
       );
@@ -1183,7 +1563,21 @@ export class DshAgentWakeBridge {
       const finishedAt = Date.now();
 
       if (outcome.kind === 'completed') {
-        if (this.disposed || request.signal.aborted || !outcome.replyText) return;
+        if (this.disposed || request.signal.aborted) return;
+        if (typeof this.node.updateRoomWakeEpochMetrics === 'function') {
+          const surfaceTokens = readSessionSurfaceTokens(
+            this.ctx,
+            agent.session,
+            epochRecord.surfaceTokens,
+            promptText.length + (outcome.replyText?.length ?? 0),
+          );
+          this.node.updateRoomWakeEpochMetrics(roomId, {
+            lastWakeAt: this.now(),
+            surfaceTokens,
+            lastCursorSeq: request.triggerMessage.seq,
+          });
+        }
+        if (!outcome.replyText) return;
         closeRunningSteps('done', finishedAt);
         traceStatus = 'completed';
         const finalTrace = currentTrace(finishedAt, true);
@@ -1306,7 +1700,19 @@ export class DshAgentWakeBridge {
       if (!publishedFinalIdle) {
         this.node.publishAgentStatus({ roomId, status: 'idle', startedAt });
       }
+      if (!this.disposed && !this.activeTurnsByRoom.has(roomId) && this.handles.has(roomId)) {
+        this.scheduleIdleDispose(roomId);
+      }
       resolveDone();
+    }
+  }
+
+  private safeGetRecentRoomMessages(roomId: RoomId): RoomMessage[] {
+    if (typeof this.node.getRoomMessages !== 'function') return [];
+    try {
+      return this.node.getRoomMessages(roomId, { afterSeq: 0, limit: 200 });
+    } catch {
+      return [];
     }
   }
 
@@ -1432,14 +1838,28 @@ export class DshAgentWakeBridge {
     }
   }
 
-  private async getOrCreateHandle(roomId: RoomId): Promise<AgentHandle> {
+  private async getOrCreateHandle(
+    roomId: RoomId,
+    initialEpoch: RoomWakeEpochRecord,
+    triggerSeq: number,
+  ): Promise<HandleResolution> {
     const existing = this.handles.get(roomId);
-    if (existing) return existing;
+    if (existing) {
+      if (existing.epoch === initialEpoch.epoch && existing.sessionId === initialEpoch.sessionId) {
+        this.clearIdleDisposeTimer(existing);
+        return { handle: existing.handle, epochRecord: initialEpoch, healedFromLockConflict: false };
+      }
+      await this.disposeRoomHandle(roomId, 'epoch_mismatch');
+    }
 
     const inflight = this.creating.get(roomId);
-    if (inflight) return inflight;
+    if (inflight) {
+      const res = await inflight;
+      return { handle: res.handle, epochRecord: res.epochRecord, healedFromLockConflict: false };
+    }
 
-    const sessionId = brandString<SessionId>(`${WAKE_SESSION_PREFIX}${roomId}`);
+    let targetEpoch = initialEpoch;
+    let targetSessionId = brandString<SessionId>(targetEpoch.sessionId);
     const resolvedModel = await this.resolveMouthModelSelection();
     const agentOptions = resolvedModel
       ? {
@@ -1449,9 +1869,10 @@ export class DshAgentWakeBridge {
         }
       : undefined;
 
-    const promise = (async () => {
+    const promise = (async (): Promise<HandleResolution> => {
       const presets = getOptionalAgentPresets(this.ctx);
       const resolvedPresetId = await this.resolveCodingPresetId(presets);
+      const resolvedCwd = resolveMouthSessionCwd(this.node, roomId);
 
       const setup: AgentSetup = async (agentCtx) => {
         try {
@@ -1469,42 +1890,79 @@ export class DshAgentWakeBridge {
       };
 
       let handle: AgentHandle | undefined;
+      let healedFromLockConflict = false;
       if (typeof this.ctx.agents.resume === 'function') {
         try {
           handle = await this.ctx.agents.resume({
-            resumeSessionId: sessionId,
+            resumeSessionId: targetSessionId,
             ...(agentOptions ? { agentOptions } : {}),
             setup,
           });
           this.ctx.logger.debug('TailAgent resumed persisted room session', {
             roomId,
-            sessionId,
+            sessionId: targetSessionId,
+            epoch: targetEpoch.epoch,
             agentPreset: resolvedPresetId ?? null,
           });
         } catch (err) {
-          this.ctx.logger.debug('TailAgent could not resume room session, creating fresh session', {
-            roomId,
-            sessionId,
-            error: err instanceof Error ? err.message : String(err),
-          });
+          const kind = classifySessionResumeError(err);
+          if (kind === 'already_owned') {
+            const lockedSessionId = targetEpoch.sessionId;
+            const summary = buildCarryoverSummary(
+              this.safeGetRecentRoomMessages(roomId).filter((m) => m.seq < triggerSeq),
+            );
+            targetEpoch = this.node.advanceRoomWakeEpoch(roomId, {
+              reason: 'lock_conflict_heal',
+              summary,
+              cursorSeq: Math.max(targetEpoch.lastCursorSeq, Math.max(0, triggerSeq - 1)),
+            });
+            targetSessionId = brandString<SessionId>(targetEpoch.sessionId);
+            healedFromLockConflict = true;
+            this.ctx.logger.warn('TailAgent wake session is already owned; self-healing to fresh epoch', {
+              roomId,
+              lockedSessionId,
+              nextSessionId: targetEpoch.sessionId,
+              epoch: targetEpoch.epoch,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          } else if (kind === 'not_found') {
+            this.ctx.logger.debug('TailAgent room epoch session not found on disk, creating fresh side session', {
+              roomId,
+              sessionId: targetSessionId,
+              epoch: targetEpoch.epoch,
+            });
+          } else {
+            throw err;
+          }
         }
       }
 
       if (!handle) {
         handle = await this.ctx.agents.create({
-          sessionId,
+          sessionId: targetSessionId,
           meta: {
-            cwd: process.cwd(),
+            cwd: resolvedCwd,
             ...(resolvedPresetId ? { agentPreset: resolvedPresetId } : {}),
+            origin: 'side',
           },
           ...(agentOptions ? { agentOptions } : {}),
           setup,
         });
       }
 
-      this.handles.set(roomId, handle);
+      if (this.disposed) {
+        await handle.dispose().catch(() => {});
+        throw new Error('TailAgent wake bridge disposed during session setup');
+      }
+
+      this.handles.set(roomId, {
+        sessionId: targetEpoch.sessionId,
+        epoch: targetEpoch.epoch,
+        handle,
+        idleTimer: null,
+      });
       this.creating.delete(roomId);
-      return handle;
+      return { handle, epochRecord: targetEpoch, healedFromLockConflict };
     })().catch((err) => {
       this.creating.delete(roomId);
       throw err;
@@ -1514,8 +1972,225 @@ export class DshAgentWakeBridge {
     return promise;
   }
 
+  async resetRoomContext(roomId: RoomId): Promise<RoomWakeEpochRecord> {
+    const room = this.node.listRooms().find((r) => r.roomId === roomId);
+    if (!room) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${roomId}`, 404);
+    }
+    await this.stopRoomTurn(roomId);
+    await this.disposeRoomHandle(roomId, 'manual_reset');
+    const latestSeq = Math.max(0, room.nextSeq - 1);
+    return this.node.advanceRoomWakeEpoch(roomId, {
+      reason: 'manual_reset',
+      summary: null,
+      cursorSeq: latestSeq,
+    });
+  }
+
+  async forkRoomToLocal(roomId: RoomId): Promise<ForkRoomToLocalResult> {
+    const room = this.node.listRooms().find((r) => r.roomId === roomId);
+    if (!room) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${roomId}`, 404);
+    }
+    const cwd = resolveMouthSessionCwd(this.node, roomId);
+    const epochRecord = this.node.getRoomWakeEpoch(roomId);
+    const roomMessages = this.safeGetRecentRoomMessages(roomId);
+    const newSessionId = `session-${randomUUID()}`;
+    const brandedChildId = brandString<SessionId>(newSessionId);
+    const presets = getOptionalAgentPresets(this.ctx);
+    const resolvedPresetId = await this.resolveCodingPresetId(presets);
+    const resolvedModel = await this.resolveMouthModelSelection();
+    const agentOptions = resolvedModel
+      ? {
+          provider: resolvedModel.provider,
+          model: resolvedModel.model,
+          ...(resolvedModel.reasoningEffort ? { reasoningEffort: resolvedModel.reasoningEffort } : {}),
+        }
+      : undefined;
+
+    let forkedFromDisk = false;
+
+    const sessionQuery = (this.ctx as unknown as { get(name: string): unknown }).get('sessionQuery') as
+      | {
+          observeSession?: (id: SessionId) => Promise<{
+            readonly events: readonly unknown[];
+            readonly data: {
+              fork(childId: SessionId, options: { at: number; meta: Record<string, unknown> }): Promise<{
+                flush?: () => Promise<void>;
+                close?: () => Promise<void>;
+              }>;
+            };
+            [Symbol.dispose]?: () => void;
+          }>;
+        }
+      | undefined;
+
+    if (sessionQuery && typeof sessionQuery.observeSession === 'function') {
+      let observed: Awaited<ReturnType<NonNullable<typeof sessionQuery.observeSession>>> | undefined;
+      try {
+        observed = await sessionQuery.observeSession(brandString<SessionId>(epochRecord.sessionId));
+        const boundary = latestCompletedPrefixBoundary(observed.events);
+        if (boundary !== undefined && observed.data && typeof observed.data.fork === 'function') {
+          const childData = await observed.data.fork(brandedChildId, {
+            at: boundary,
+            meta: {
+              cwd,
+              ...(resolvedPresetId ? { agentPreset: resolvedPresetId } : {}),
+            },
+          });
+          try {
+            if (typeof childData.flush === 'function') {
+              await childData.flush();
+            }
+          } finally {
+            if (typeof childData.close === 'function') {
+              await childData.close();
+            }
+          }
+          forkedFromDisk = true;
+        }
+      } catch (err) {
+        if (!isObserveNotFoundError(err)) {
+          throw err;
+        }
+      } finally {
+        observed?.[Symbol.dispose]?.();
+      }
+    }
+
+    if (!forkedFromDisk) {
+      const sessionDataSvc = (this.ctx as unknown as { get(name: string): unknown }).get('sessionData') as
+        | {
+            open?: (id: SessionId, options: { mode: 'read' }) => Promise<{
+              snapshotEvents?: () => readonly unknown[];
+              readonly events?: readonly unknown[];
+              fork(childId: SessionId, options: { at: number; meta: Record<string, unknown> }): Promise<{
+                flush?: () => Promise<void>;
+                close?: () => Promise<void>;
+              }>;
+              close?: () => Promise<void>;
+            }>;
+          }
+        | undefined;
+      if (sessionDataSvc && typeof sessionDataSvc.open === 'function') {
+        let sourceData: Awaited<ReturnType<NonNullable<typeof sessionDataSvc.open>>> | undefined;
+        try {
+          sourceData = await sessionDataSvc.open(brandString<SessionId>(epochRecord.sessionId), { mode: 'read' });
+          const events = typeof sourceData.snapshotEvents === 'function'
+            ? sourceData.snapshotEvents()
+            : (sourceData.events ?? []);
+          const boundary = latestCompletedPrefixBoundary(events);
+          if (boundary !== undefined && typeof sourceData.fork === 'function') {
+            const childData = await sourceData.fork(brandedChildId, {
+              at: boundary,
+              meta: {
+                cwd,
+                ...(resolvedPresetId ? { agentPreset: resolvedPresetId } : {}),
+              },
+            });
+            try {
+              if (typeof childData.flush === 'function') {
+                await childData.flush();
+              }
+            } finally {
+              if (typeof childData.close === 'function') {
+                await childData.close();
+              }
+            }
+            forkedFromDisk = true;
+          }
+        } catch (err) {
+          if (!isObserveNotFoundError(err)) {
+            throw err;
+          }
+        } finally {
+          if (sourceData && typeof sourceData.close === 'function') {
+            await sourceData.close().catch(() => {});
+          }
+        }
+      }
+    }
+
+    if (!forkedFromDisk) {
+      const handle = await this.ctx.agents.create({
+        sessionId: brandedChildId,
+        meta: {
+          cwd,
+          ...(resolvedPresetId ? { agentPreset: resolvedPresetId } : {}),
+        },
+        ...(agentOptions ? { agentOptions } : {}),
+        setup: async (agentCtx) => {
+          try {
+            if (typeof installModelSelection === 'function') {
+              installModelSelection(agentCtx);
+            }
+          } catch {
+            // Optional helper under lightweight unit-test mocks.
+          }
+          if (presets && resolvedPresetId) {
+            await presets.mount(agentCtx, resolvedPresetId);
+          }
+        },
+      });
+      try {
+        const snapshotText = formatForkSnapshotText(room, roomMessages, epochRecord);
+        const rawSess: unknown = handle.agent.session;
+        if (rawSess && typeof rawSess === 'object') {
+          const maybeAppend = (rawSess as { append?: unknown }).append;
+          if (typeof maybeAppend === 'function') {
+            (maybeAppend as (type: string, data: unknown, opts?: unknown) => unknown).call(
+              rawSess,
+              'user/message',
+              createUserMessage({
+                content: [{ type: 'text', text: snapshotText }],
+                source: { kind: 'user' },
+              }),
+              { surfaceOp: 'append' },
+            );
+          }
+          const maybeFlush = (rawSess as { flush?: unknown }).flush;
+          if (typeof maybeFlush === 'function') {
+            await (maybeFlush as () => Promise<void>).call(rawSess);
+          }
+        }
+      } finally {
+        await handle.dispose().catch(() => {});
+      }
+    }
+
+    try {
+      const registry = (this.ctx as unknown as { get(name: string): unknown }).get('workspaceRegistry') as
+        | {
+            resolveByPath?: (path: string) => Promise<{ attachSession?: (sessionId: string) => Promise<void> } | undefined>;
+          }
+        | undefined;
+      if (registry && typeof registry.resolveByPath === 'function') {
+        const ws = await registry.resolveByPath(cwd);
+        if (ws && typeof ws.attachSession === 'function') {
+          await ws.attachSession(newSessionId);
+        }
+      }
+    } catch (err) {
+      this.ctx.logger.debug('TailAgent soft workspaceRegistry attach skipped after forkToLocal', {
+        roomId,
+        newSessionId,
+        cwd,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    return {
+      sessionId: newSessionId,
+      cwd,
+      forkedFromEpoch: epochRecord.epoch,
+      messageCount: roomMessages.length,
+    };
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.unsubscribeNodeEvents?.();
+    this.unsubscribeNodeEvents = null;
     for (const approval of [...this.pendingApprovals.values()]) {
       this.settlePendingApproval(approval, 'cancelled');
     }
@@ -1533,10 +2208,13 @@ export class DshAgentWakeBridge {
     for (const dispose of this.approvalDisposers.splice(0)) {
       dispose();
     }
-    const handles = [...this.handles.values()];
+    const entries = [...this.handles.values()];
     this.handles.clear();
     this.creating.clear();
     this.roomStates.clear();
-    await Promise.allSettled(handles.map((handle) => handle.dispose()));
+    for (const entry of entries) {
+      this.clearIdleDisposeTimer(entry);
+    }
+    await Promise.allSettled(entries.map((entry) => entry.handle.dispose().catch(() => {})));
   }
 }

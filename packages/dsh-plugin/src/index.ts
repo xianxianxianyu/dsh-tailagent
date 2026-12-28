@@ -9,8 +9,9 @@ import {
   type Logger,
   type NodePermissionPreset,
 } from '@tailagent/core';
-import { mountTailAgentApiRoutes } from './api-routes.ts';
+import { mountTailAgentApiRoutes, type RoomContextController } from './api-routes.ts';
 import { createCordisDshHandExecutor } from './dsh-hand-adapter.ts';
+import { classifySessionResumeError } from './session-errors.ts';
 import {
   isTailAgentWakeSessionId,
   registerMouthTools,
@@ -19,14 +20,23 @@ import {
 } from './tools.ts';
 import {
   DEFAULT_AGENT_PRESET,
+  DEFAULT_WAKE_EPOCH_IDLE_ROTATE_MS,
+  DEFAULT_WAKE_EPOCH_TOKEN_BUDGET,
+  DEFAULT_WAKE_HANDLE_IDLE_DISPOSE_MS,
   DEFAULT_WAKE_IDLE_TIMEOUT_MS,
   DEFAULT_WAKE_TIMEOUT_MS,
   DshAgentWakeBridge,
   formatWakePrompt,
+  type ForkRoomToLocalResult,
 } from './wake.ts';
 import { mountTailAgentWebUi } from './web-ui.ts';
 
 export {
+  classifySessionResumeError,
+  createCordisDshHandExecutor,
+  DEFAULT_WAKE_EPOCH_IDLE_ROTATE_MS,
+  DEFAULT_WAKE_EPOCH_TOKEN_BUDGET,
+  DEFAULT_WAKE_HANDLE_IDLE_DISPOSE_MS,
   DEFAULT_WAKE_IDLE_TIMEOUT_MS,
   DEFAULT_WAKE_TIMEOUT_MS,
   DshAgentWakeBridge,
@@ -35,6 +45,7 @@ export {
   registerMouthTools,
   registerTailAgentTools,
   WAKE_SESSION_PREFIX,
+  type ForkRoomToLocalResult,
 };
 
 declare const __TAILAGENT_PLUGIN_VERSION__: string | undefined;
@@ -73,6 +84,9 @@ export interface Config {
   maxAttachmentBytes?: number;
   wakeIdleTimeoutMs: number;
   wakeTimeoutMs: number;
+  wakeHandleIdleDisposeMs: number;
+  wakeEpochIdleRotateMs: number;
+  wakeEpochTokenBudget: number;
   tailscaleBin?: string;
 }
 
@@ -102,6 +116,9 @@ export const Config: Schema<Config> = Schema.object({
   maxAttachmentBytes: Schema.number().description('Maximum size in bytes for room file attachments (defaults to 50 MiB).'),
   wakeIdleTimeoutMs: Schema.number().default(DEFAULT_WAKE_IDLE_TIMEOUT_MS).description('Inactivity watchdog timeout between agent steps/tools/chunks (ms).'),
   wakeTimeoutMs: Schema.number().default(DEFAULT_WAKE_TIMEOUT_MS).description('Hard maximum wall-clock ceiling for an in-process agent turn (ms).'),
+  wakeHandleIdleDisposeMs: Schema.number().default(DEFAULT_WAKE_HANDLE_IDLE_DISPOSE_MS).description('Dispose cached idle room wake handles after this delay (ms; 0 disables).'),
+  wakeEpochIdleRotateMs: Schema.number().default(DEFAULT_WAKE_EPOCH_IDLE_ROTATE_MS).description('Rotate room wake session epoch after this idle gap (ms; 0 disables).'),
+  wakeEpochTokenBudget: Schema.number().default(DEFAULT_WAKE_EPOCH_TOKEN_BUDGET).description('Rotate room wake session epoch when surface tokens exceed this budget (0 disables).'),
   tailscaleBin: Schema.string().description('Optional explicit path to the tailscale CLI binary.'),
 });
 
@@ -128,7 +145,7 @@ export class TailAgentService extends Service {
 
     this.node = new TailAgentNode({
       dataDir,
-      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.8.1',
+      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.8.2',
       ...(config.displayName?.trim() ? { displayName: config.displayName.trim() } : {}),
       ...(config.agentHandle?.trim() ? { agentHandle: config.agentHandle.trim() } : {}),
       peerHost: config.peerHost,
@@ -166,8 +183,36 @@ export class TailAgentService extends Service {
       toolsCtx.effect(() => registerTailAgentTools(toolsCtx, this.node), 'tailagent: agent tools');
     });
 
+    let activeWakeBridge: DshAgentWakeBridge | null = null;
+    const roomContextController: RoomContextController = {
+      resetRoomContext: async (roomId) => {
+        if (activeWakeBridge) {
+          return activeWakeBridge.resetRoomContext(roomId);
+        }
+        const room = this.node.listRooms().find((r) => r.roomId === roomId);
+        if (!room) {
+          throw new Error(`Room not found: ${roomId}`);
+        }
+        return this.node.advanceRoomWakeEpoch(roomId, {
+          reason: 'manual_reset',
+          summary: null,
+          cursorSeq: Math.max(0, room.nextSeq - 1),
+        });
+      },
+      forkRoomToLocal: async (roomId) => {
+        if (!activeWakeBridge) {
+          const { TailAgentError } = await import('@tailagent/core');
+          throw new TailAgentError('DSH_AGENTS_UNAVAILABLE', 'DSH agent service is unavailable on this node', 503);
+        }
+        return activeWakeBridge.forkRoomToLocal(roomId);
+      },
+    };
+
     this.ctx.inject(['connection'], (connCtx) => {
-      connCtx.effect(() => mountTailAgentApiRoutes(connCtx, this.node), 'tailagent: connection API routes');
+      connCtx.effect(
+        () => mountTailAgentApiRoutes(connCtx, this.node, roomContextController),
+        'tailagent: connection API routes',
+      );
     });
 
     this.ctx.inject(['webServer'], (webCtx) => {
@@ -187,7 +232,11 @@ export class TailAgentService extends Service {
         ...(this.pluginConfig.mouthPreset?.trim() ? { mouthPreset: this.pluginConfig.mouthPreset.trim() } : {}),
         wakeIdleTimeoutMs: this.pluginConfig.wakeIdleTimeoutMs,
         wakeTimeoutMs: this.pluginConfig.wakeTimeoutMs,
+        wakeHandleIdleDisposeMs: this.pluginConfig.wakeHandleIdleDisposeMs,
+        wakeEpochIdleRotateMs: this.pluginConfig.wakeEpochIdleRotateMs,
+        wakeEpochTokenBudget: this.pluginConfig.wakeEpochTokenBudget,
       });
+      activeWakeBridge = bridge;
       this.node.setAgentWakeHandler((req) => bridge.handleWake(req));
       const dshHandRunner = new DshHandRunner({ executor: createCordisDshHandExecutor(agentCtx) });
       const unregisterDshHand = this.node.registerHandRunner(dshHandRunner);
@@ -202,6 +251,9 @@ export class TailAgentService extends Service {
         decideToolApproval: (input) => bridge.decideToolApproval(input),
       });
       agentCtx.effect(() => async () => {
+        if (activeWakeBridge === bridge) {
+          activeWakeBridge = null;
+        }
         unregisterDshHand();
         this.node.setAgentWakeHandler(null);
         this.node.setAgentControlHandler({

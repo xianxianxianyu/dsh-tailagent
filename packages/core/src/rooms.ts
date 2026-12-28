@@ -166,6 +166,7 @@ function areMemberListsEqual(a: readonly RoomMember[], b: readonly RoomMember[])
 
 export interface RoomEventCallbacks {
   readonly onRoomUpdated: (room: Room) => void;
+  readonly onRoomClosed?: (roomId: RoomId, reason: string) => void;
   readonly onRoomMessage: (message: RoomMessage) => void;
   readonly onCircuitBreaker: (roomId: RoomId, chainId: ChainId, hop: number, maxHops: number) => void;
   readonly onAgentStatus?: (status: AgentStatusEvent) => void;
@@ -1229,12 +1230,14 @@ export class RoomEngine {
     this.broadcastRoomMessage(updatedRoom, message);
   }
 
-  removePeerFromHostedRooms(peerId: PeerId, reason: string): void {
+  removePeerFromHostedRooms(peerId: PeerId, reason: string): RoomId[] {
     const hosted = this.storage.listHostedRooms(this.identity.peerId);
+    const affectedRoomIds: RoomId[] = [];
     const nowMs = this.now();
     for (const room of hosted) {
       const { removedMembers, changed, room: afterRemove } = this.storage.removePeerFromRoom(room.roomId, peerId, nowMs);
       if (!changed || !afterRemove) continue;
+      affectedRoomIds.push(room.roomId);
 
       const label = removedMembers.find((m) => m.kind === 'agent')?.handle ?? peerId;
       const { message: notice, room: updatedRoom } = this.storage.appendPrimaryMessage({
@@ -1264,6 +1267,7 @@ export class RoomEngine {
         });
       }
     }
+    return affectedRoomIds;
   }
 
   syncRoomsToPeer(peerId: PeerId): void {
@@ -1582,6 +1586,7 @@ export class RoomEngine {
     this.router.interruptRoom(roomId);
     this.clearRoomAgentStatuses(roomId);
     this.callbacks.onRoomUpdated(updatedRoom);
+    this.callbacks.onRoomClosed?.(roomId, reason);
     this.callbacks.onRoomMessage(notice);
     this.broadcastRoomSync(updatedRoom);
     return updatedRoom;
@@ -1781,6 +1786,7 @@ export class RoomEngine {
             this.storage.revokeRoomGrant(scopedRoomId, fromPeerId, 'host', nowMs, frame.reason);
             const closed = this.storage.closeRoom(scopedRoomId, nowMs);
             if (closed) this.callbacks.onRoomUpdated(closed);
+            this.callbacks.onRoomClosed?.(scopedRoomId, frame.reason);
             this.callbacks.onRoomGuestRevoked?.(scopedRoomId, this.identity.peerId, frame.reason);
             this.transport.severRoomGuest(scopedRoomId, fromPeerId, frame.reason, undefined, 4403);
           }

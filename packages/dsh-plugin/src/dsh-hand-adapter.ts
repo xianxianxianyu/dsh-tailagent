@@ -5,8 +5,13 @@ import { brandString } from '@deepseek-ai/dsh-brand';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { SessionId } from '@deepseek-ai/dsh-session';
 import type { DshHandExecutor } from '@tailagent/core';
+import { classifySessionResumeError } from './session-errors.ts';
 
 const HAND_SESSION_PREFIX = 'tailagent-hand-';
+
+function makeDshHandSessionId(): string {
+  return `${HAND_SESSION_PREFIX}${randomBytes(8).toString('base64url')}`;
+}
 
 function extractText(content: readonly { readonly type: string; readonly text?: string }[]): string {
   const parts: string[] = [];
@@ -28,15 +33,8 @@ export function createCordisDshHandExecutor(agentCtx: Context): DshHandExecutor 
 
   return {
     async runTurn(request) {
-      const convId = request.externalConvId?.trim() || `${HAND_SESSION_PREFIX}${randomBytes(8).toString('base64url')}`;
-      const sessionId = brandString<SessionId>(convId);
-      request.onEvent({
-        kind: 'init',
-        externalConvId: convId,
-        pid: process.pid,
-        model: request.model,
-        cwd: request.workspacePath,
-      });
+      let convId = request.externalConvId?.trim() || makeDshHandSessionId();
+      let sessionId = brandString<SessionId>(convId);
 
       const setup: AgentSetup = async (subCtx) => {
         try {
@@ -57,25 +55,45 @@ export function createCordisDshHandExecutor(agentCtx: Context): DshHandExecutor 
       };
 
       let handle: AgentHandle | undefined;
-      if (request.externalConvId && typeof agentCtx.agents.resume === 'function') {
+      if (request.externalConvId?.trim() && typeof agentCtx.agents.resume === 'function') {
         try {
           handle = await agentCtx.agents.resume({
             resumeSessionId: sessionId,
             setup,
           });
-        } catch {
-          handle = undefined;
+        } catch (err) {
+          const kind = classifySessionResumeError(err);
+          if (kind === 'already_owned') {
+            const lockedConvId = convId;
+            convId = makeDshHandSessionId();
+            sessionId = brandString<SessionId>(convId);
+            agentCtx.logger?.warn?.('TailAgent DshHand session is already owned; allocating fresh side session', {
+              handSessionId: request.handSessionId,
+              lockedConvId,
+              nextConvId: convId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          } else if (kind !== 'not_found') {
+            throw err;
+          }
         }
       }
       if (!handle) {
         handle = await agentCtx.agents.create({
           sessionId,
-          meta: { cwd: request.workspacePath },
+          meta: { cwd: request.workspacePath, origin: 'side' },
           setup,
         });
       }
 
       activeHandles.set(request.handSessionId, handle);
+      request.onEvent({
+        kind: 'init',
+        externalConvId: convId,
+        pid: process.pid,
+        model: request.model,
+        cwd: request.workspacePath,
+      });
       let replyText = '';
       let aborted = false;
       let toolStepIdx = 0;
@@ -241,6 +259,9 @@ export function createCordisDshHandExecutor(agentCtx: Context): DshHandExecutor 
         };
       } finally {
         request.signal.removeEventListener('abort', onAbort);
+        if (handle) {
+          await handle.dispose().catch(() => {});
+        }
         if (activeHandles.get(request.handSessionId) === handle) {
           activeHandles.delete(request.handSessionId);
         }

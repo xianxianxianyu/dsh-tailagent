@@ -108,13 +108,28 @@ export function apply(ctx: TailAgentClientContext): void {
     ),
   );
 
+  const openLocalSession = (sessionId: string): boolean => {
+    try {
+      const uiWorkspace = (ctx as unknown as { get?: (name: string) => unknown }).get?.('uiWorkspace') as
+        | { readonly openSession?: (id: string) => void }
+        | undefined;
+      if (uiWorkspace && typeof uiWorkspace.openSession === 'function') {
+        uiWorkspace.openSession(sessionId);
+        return true;
+      }
+    } catch {
+      // Optional navigation when hosted inside DSH Desktop/Web workspace UI.
+    }
+    return false;
+  };
+
   ctx.slots.inject('main', () =>
     ctx.slots.register(
       {
         name: 'main',
         key: TAILAGENT_NS,
         locale: TAILAGENT_NS,
-        inject: () => ({ store, hooks: { tailagent: store.observable } }),
+        inject: () => ({ store, onOpenLocalSession: openLocalSession, hooks: { tailagent: store.observable } }),
       },
       TailAgentApp,
     ),

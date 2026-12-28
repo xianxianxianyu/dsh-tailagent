@@ -2,12 +2,15 @@ import { useEffect, useState } from 'react';
 import {
   Button,
   IconChevronDownOutlineRegular,
+  IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
   IconCopyOutlineRegular,
+  IconFolderOpenOutlineRegular,
   IconGlobeOutlineRegular,
   IconLinkOutlineRegular,
   IconPlusOutlineRegular,
   IconRefreshOutlineRegular,
+  IconTrashOutlineRegular,
   Input,
   StateDot,
   Tag,
@@ -15,20 +18,36 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import type {
   DiscoveredPeer,
+  FleetSnapshot,
   NodeAgentSettings,
   NodePermissionPreset,
   PlaybookListResult,
+  Room,
+  RoomWorkspaceBindingView,
   TailAgentStateSnapshot,
+  TaskRecord,
 } from '../../shared/api.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
+import type { TailAgentSettingsTab } from '../store.ts';
 import type { ConnectionStatus } from '../transport.ts';
-import { formatDurationMMSS, formatTemplate, isDiscoveredPeerMatched } from '../utils.ts';
+import { formatDurationMMSS, formatTemplate, isDiscoveredPeerMatched, isRoomGuestOnSelf } from '../utils.ts';
+import { FleetView } from './FleetView.tsx';
 
 interface SettingsViewProps {
+  readonly activeTab: TailAgentSettingsTab;
   readonly snapshot: TailAgentStateSnapshot | null;
+  readonly rooms: readonly Room[];
+  readonly activeRoom: Room | null;
+  readonly roomWorkspacesByRoom: Readonly<Record<string, readonly RoomWorkspaceBindingView[]>>;
+  readonly fleet: FleetSnapshot | null;
   readonly connectionStatus: ConnectionStatus;
   readonly playbooks: PlaybookListResult | null;
   readonly t: (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
+  readonly onSelectTab: (tab: TailAgentSettingsTab) => void;
+  readonly onSelectRoom: (roomId: string) => void;
+  readonly onOpenBindWorkspace: (roomId: string) => void;
+  readonly onUnbindWorkspace: (roomId: string, workspaceId: string) => void;
+  readonly onBack: () => void;
   readonly onUpdateProfile: (displayName: string, agentHandle: string) => Promise<void>;
   readonly onUpdateNodeSettings: (patch: Partial<NodeAgentSettings>) => Promise<void>;
   readonly onQuickGenerateCode: () => void;
@@ -38,6 +57,18 @@ interface SettingsViewProps {
   readonly onApprovePending: (peerId: string) => void;
   readonly onRequestDismatch: (peerId: string, name: string) => void;
   readonly onRefreshPlaybooks: () => Promise<void>;
+  readonly onRefreshFleet: () => void;
+  readonly onRegisterRepo: (path: string) => Promise<void>;
+  readonly onRefreshProject: (projectId: string) => Promise<void>;
+  readonly onJumpToTask: (roomId: string, taskId: string) => void;
+  readonly onStopTask: (taskId: string) => Promise<TaskRecord>;
+  readonly onTriggerBlindReview: (parentTaskId: string, targetPeerId?: string) => Promise<void>;
+  readonly onRunGcAudit: (projectId?: string) => Promise<void>;
+  readonly onConfirmGcCleanup: (auditId: string, workspacePaths: readonly string[]) => Promise<void>;
+  readonly onDismissGcAudit: (auditId: string) => Promise<void>;
+  readonly onInspectMergeStack: () => Promise<void>;
+  readonly onExecuteTaskMerge: (taskId: string) => Promise<void>;
+  readonly onExecuteMergeStack: () => Promise<void>;
   readonly onCopied: () => void;
 }
 
@@ -48,10 +79,20 @@ const PERMISSION_PRESETS: readonly NodePermissionPreset[] = [
 ];
 
 export function SettingsView({
+  activeTab,
   snapshot,
+  rooms,
+  activeRoom,
+  roomWorkspacesByRoom,
+  fleet,
   connectionStatus,
   playbooks,
   t,
+  onSelectTab,
+  onSelectRoom,
+  onOpenBindWorkspace,
+  onUnbindWorkspace,
+  onBack,
   onUpdateProfile,
   onUpdateNodeSettings,
   onQuickGenerateCode,
@@ -61,6 +102,18 @@ export function SettingsView({
   onApprovePending,
   onRequestDismatch,
   onRefreshPlaybooks,
+  onRefreshFleet,
+  onRegisterRepo,
+  onRefreshProject,
+  onJumpToTask,
+  onStopTask,
+  onTriggerBlindReview,
+  onRunGcAudit,
+  onConfirmGcCleanup,
+  onDismissGcAudit,
+  onInspectMergeStack,
+  onExecuteTaskMerge,
+  onExecuteMergeStack,
   onCopied,
 }: SettingsViewProps) {
   const [displayName, setDisplayName] = useState(snapshot?.self.displayName ?? '');
@@ -148,6 +201,11 @@ export function SettingsView({
     );
   });
 
+  const pendingPeerCount = snapshot?.pendingMatches.length ?? 0;
+  const targetRoom = activeRoom ?? rooms[0] ?? null;
+  const targetRoomWorkspaces = targetRoom ? (roomWorkspacesByRoom[targetRoom.roomId] ?? []) : [];
+  const isGuestInTargetRoom = targetRoom ? isRoomGuestOnSelf(targetRoom, snapshot) : false;
+
   const handleSaveIdentity = async () => {
     if (!displayName.trim() || !agentHandle.trim()) return;
     setSavingProfile(true);
@@ -184,12 +242,19 @@ export function SettingsView({
   };
 
   return (
-    <main className="ta-subpage" data-testid="ta-settings-view">
-      <div className="ta-subpage-inner">
-        <div className="ta-subpage-header">
-          <div>
-            <h1 className="ta-subpage-title">{t('settings.title')}</h1>
-          </div>
+    <main className="ta-subpage ta-settings-surface" data-testid="ta-settings-view">
+      <div className="ta-subpage-inner ta-settings-inner">
+        <div className="ta-settings-topbar">
+          <button
+            type="button"
+            className="ta-settings-back-btn"
+            data-testid="ta-settings-back-btn"
+            onClick={onBack}
+          >
+            <IconChevronLeftOutlineRegular size={15} />
+            <span>{t('settings.backToWorkspace')}</span>
+          </button>
+
           <div className="ta-status-strip">
             <span className="ta-status-strip-item">
               <StateDot state={connDotState} size={6} />
@@ -224,352 +289,510 @@ export function SettingsView({
           </div>
         </div>
 
-        {/* 1. Identity */}
-        <section className="ta-card">
-          <div className="ta-card-title">{t('settings.identityTitle')}</div>
-          <div className="ta-form-two-col">
-            <div className="ta-field">
-              <label className="ta-field-label" htmlFor="ta-set-display-name">{t('modal.profile.displayNameLabel')}</label>
-              <Input
-                id="ta-set-display-name"
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-              />
-            </div>
-            <div className="ta-field">
-              <label className="ta-field-label" htmlFor="ta-set-handle">{t('modal.profile.agentHandleLabel')}</label>
-              <Input
-                id="ta-set-handle"
-                value={agentHandle}
-                onChange={(e) => setAgentHandle(e.target.value)}
-              />
-            </div>
-          </div>
-          <div className="ta-card-footer-row">
-            <span className="ta-mono-muted">
-              {snapshot ? `${snapshot.self.peerId} · :${snapshot.self.peerPort} · v${snapshot.self.pluginVersion ?? '0.8.1'}` : ''}
-            </span>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={savingProfile || !displayName.trim() || !agentHandle.trim()}
-              onClick={() => void handleSaveIdentity()}
+        <div className="ta-settings-hero">
+          <h1 className="ta-subpage-title">{t('settings.title')}</h1>
+          <div className="ta-settings-segmented" role="tablist" aria-label={t('settings.title')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'devices'}
+              data-testid="ta-settings-tab-devices"
+              className={`ta-settings-seg-btn${activeTab === 'devices' ? ' ta-active' : ''}`}
+              onClick={() => onSelectTab('devices')}
             >
-              {t('modal.profile.save')}
-            </Button>
+              <span>{t('settings.tabDevices')}</span>
+              {pendingPeerCount > 0 && <span className="ta-settings-tab-dot" aria-hidden="true" />}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'workspace'}
+              data-testid="ta-settings-tab-workspace"
+              className={`ta-settings-seg-btn${activeTab === 'workspace' ? ' ta-active' : ''}`}
+              onClick={() => onSelectTab('workspace')}
+            >
+              <span>{t('settings.tabWorkspace')}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'models'}
+              data-testid="ta-settings-tab-models"
+              className={`ta-settings-seg-btn${activeTab === 'models' ? ' ta-active' : ''}`}
+              onClick={() => onSelectTab('models')}
+            >
+              <span>{t('settings.tabModels')}</span>
+            </button>
           </div>
-        </section>
+        </div>
 
-        {/* 2. Permissions & Model Defaults */}
-        <section className="ta-card">
-          <div className="ta-card-title">{t('settings.defaultsTitle')}</div>
-
-          <div className="ta-field">
-            <label className="ta-field-label" htmlFor="ta-set-ws-root">{t('settings.workspaceRootLabel')}</label>
-            <Input
-              id="ta-set-ws-root"
-              data-testid="ta-settings-ws-root"
-              value={wsRoot}
-              placeholder={t('settings.workspaceRootPlaceholder')}
-              onChange={(e) => setWsRoot(e.target.value)}
-            />
-          </div>
-
-          <div className="ta-field">
-            <span className="ta-field-label">{t('settings.permissionPresetLabel')}</span>
-            <div className="ta-seg-row">
-              {PERMISSION_PRESETS.map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  data-testid={`ta-perm-${preset}`}
-                  className={`ta-seg-btn${permPreset === preset ? ' ta-active' : ''}`}
-                  onClick={() => setPermPreset(preset)}
-                >
-                  {preset}
+        {activeTab === 'devices' && (
+          <div className="ta-settings-pane" role="tabpanel">
+            <section className="ta-card" data-testid="ta-settings-peers">
+              <div className="ta-card-title">{t('settings.peersTitle')}</div>
+              <div className="ta-pair-actions ta-pair-actions-wide">
+                <button type="button" className="ta-pair-chip-btn" data-testid="ta-quick-pair-code-btn" onClick={onQuickGenerateCode}>
+                  <IconLinkOutlineRegular size={12} />
+                  <span>{t('sidebar.pairCode')}</span>
                 </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="ta-form-two-col">
-            <div className="ta-field">
-              <label className="ta-field-label" htmlFor="ta-set-mouth-provider">{t('settings.mouthProviderLabel')}</label>
-              <Input
-                id="ta-set-mouth-provider"
-                value={mouthProvider}
-                placeholder="deepseek-official"
-                onChange={(e) => setMouthProvider(e.target.value)}
-              />
-            </div>
-            <div className="ta-field">
-              <label className="ta-field-label" htmlFor="ta-set-mouth-model">{t('settings.mouthModelLabel')}</label>
-              <Input
-                id="ta-set-mouth-model"
-                data-testid="ta-settings-mouth-model"
-                value={mouthModel}
-                placeholder={t('settings.mouthModelPlaceholder')}
-                onChange={(e) => setMouthModel(e.target.value)}
-              />
-            </div>
-          </div>
-
-          <div className="ta-form-two-col">
-            <div className="ta-field">
-              <label className="ta-field-label" htmlFor="ta-set-brain-model">{t('settings.brainModelLabel')}</label>
-              <div className="ta-inline-pair">
-                <Input value={brainCli} onChange={(e) => setBrainCli(e.target.value)} />
-                <Input id="ta-set-brain-model" value={brainModel} onChange={(e) => setBrainModel(e.target.value)} />
+                <button type="button" className="ta-pair-chip-btn" data-testid="ta-open-lan-join-btn" onClick={() => onOpenPairing('lan')}>
+                  <IconPlusOutlineRegular size={12} />
+                  <span>{t('sidebar.joinLan')}</span>
+                </button>
+                <button type="button" className="ta-pair-chip-btn" data-testid="ta-open-tailnet-btn" onClick={() => onOpenPairing('tailnet')}>
+                  <IconGlobeOutlineRegular size={12} />
+                  <span>{t('sidebar.tailnetAdd')}</span>
+                </button>
+                <button type="button" className="ta-pair-chip-btn" data-testid="ta-join-lan-room-btn" onClick={onOpenJoinLanRoom}>
+                  <IconLinkOutlineRegular size={12} />
+                  <span>{t('sidebar.joinLanRoom')}</span>
+                </button>
               </div>
-            </div>
-            <div className="ta-field">
-              <label className="ta-field-label" htmlFor="ta-set-hand-model">{t('settings.handModelLabel')}</label>
-              <div className="ta-inline-pair">
-                <Input value={handCli} onChange={(e) => setHandCli(e.target.value)} />
-                <Input id="ta-set-hand-model" value={handModel} onChange={(e) => setHandModel(e.target.value)} />
-              </div>
-            </div>
-          </div>
 
-          <div className="ta-card-footer-row">
-            <span className="ta-mono-muted">
-              {snapshot?.handRunners?.length
-                ? formatTemplate(t('fleet.settingsRunners'), { runners: snapshot.handRunners.join(', ') })
-                : ''}
-            </span>
-            <Button
-              variant="primary"
-              size="sm"
-              data-testid="ta-settings-save-defaults"
-              disabled={savingDefaults}
-              onClick={() => void handleSaveDefaults()}
-            >
-              {t('settings.saveDefaults')}
-            </Button>
-          </div>
-        </section>
-
-        {/* 3. Peers & Pairing (migrated cleanly from SidebarPane) */}
-        <section className="ta-card" data-testid="ta-settings-peers">
-          <div className="ta-card-title">{t('settings.peersTitle')}</div>
-          <div className="ta-pair-actions ta-pair-actions-wide">
-            <button type="button" className="ta-pair-chip-btn" data-testid="ta-quick-pair-code-btn" onClick={onQuickGenerateCode}>
-              <IconLinkOutlineRegular size={12} />
-              <span>{t('sidebar.pairCode')}</span>
-            </button>
-            <button type="button" className="ta-pair-chip-btn" data-testid="ta-open-lan-join-btn" onClick={() => onOpenPairing('lan')}>
-              <IconPlusOutlineRegular size={12} />
-              <span>{t('sidebar.joinLan')}</span>
-            </button>
-            <button type="button" className="ta-pair-chip-btn" data-testid="ta-open-tailnet-btn" onClick={() => onOpenPairing('tailnet')}>
-              <IconGlobeOutlineRegular size={12} />
-              <span>{t('sidebar.tailnetAdd')}</span>
-            </button>
-            <button type="button" className="ta-pair-chip-btn" data-testid="ta-join-lan-room-btn" onClick={onOpenJoinLanRoom}>
-              <IconLinkOutlineRegular size={12} />
-              <span>{t('sidebar.joinLanRoom')}</span>
-            </button>
-          </div>
-
-          {activeCode && secsLeft > 0 && (
-            <div className="ta-active-code-card" data-testid="ta-sidebar-active-code">
-              <div className="ta-active-code-top">
-                <span className="ta-active-code-digits">{activeCode.code}</span>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                  <span className="ta-active-code-ttl">
-                    {formatTemplate(t('sidebar.codeCountdown'), { secs: secsLeft })}
-                  </span>
-                  <button type="button" className="ta-icon-btn" aria-label={t('common.copy')} onClick={handleCopyCode}>
-                    <IconCopyOutlineRegular size={12} />
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {snapshot && snapshot.pendingMatches.length > 0 && (
-            <div className="ta-settings-list-block">
-              <div className="ta-subhead">{t('sidebar.pending')}</div>
-              {snapshot.pendingMatches.map((p) => (
-                <div key={p.peerId} className="ta-peer-card">
-                  <div className="ta-peer-card-head">
-                    <span className="ta-peer-card-name">
-                      <StateDot state={p.tombstoned ? 'error' : 'warning'} size={7} />
-                      <span>{p.displayName}</span>
-                    </span>
-                    <Tag tone={p.tombstoned ? 'danger' : 'warning'}>
-                      {p.tombstoned ? t('sidebar.dismatchedBadge') : t('sidebar.pendingBadge')}
-                    </Tag>
-                  </div>
-                  <div className="ta-peer-card-meta">@{p.agentHandle} · {p.tailscaleLogin || p.endpoint}</div>
-                  <div className="ta-peer-card-actions">
-                    <button type="button" className="ta-mini-btn ta-primary" onClick={() => onApprovePending(p.peerId)}>
-                      {t('sidebar.approve')}
-                    </button>
-                    <button type="button" className="ta-mini-btn ta-danger" onClick={() => onRequestDismatch(p.peerId, p.displayName)}>
-                      {t('sidebar.block')}
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <div className="ta-settings-list-block">
-            <div className="ta-subhead">{t('sidebar.matched')}</div>
-            {!snapshot || snapshot.peers.length === 0 ? (
-              <div className="ta-empty-hint">{t('sidebar.noMatched')}</div>
-            ) : (
-              snapshot.peers.map((p) => {
-                const trustLabel =
-                  p.trustSource === 'lan-code'
-                    ? t('sidebar.lan')
-                    : p.sameAccount
-                      ? t('sidebar.sameAccount')
-                      : t('sidebar.shared');
-                return (
-                  <div key={p.peerId} className="ta-peer-card" data-testid={`ta-peer-${p.peerId}`}>
-                    <div className="ta-peer-card-head">
-                      <span className="ta-peer-card-name">
-                        <StateDot state={p.connected ? 'done' : 'idle'} size={7} />
-                        <span>{p.displayName}</span>
+              {activeCode && secsLeft > 0 && (
+                <div className="ta-active-code-card" data-testid="ta-sidebar-active-code">
+                  <div className="ta-active-code-top">
+                    <span className="ta-active-code-digits">{activeCode.code}</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                      <span className="ta-active-code-ttl">
+                        {formatTemplate(t('sidebar.codeCountdown'), { secs: secsLeft })}
                       </span>
-                      <Tag tone={p.trustSource === 'lan-code' ? 'neutral' : p.sameAccount ? 'info' : 'warning'}>
-                        {trustLabel}
-                      </Tag>
-                    </div>
-                    <div className="ta-peer-card-meta">
-                      @{p.agentHandle} · {p.connected ? t('common.online') : t('common.offline')}
-                    </div>
-                    <div className="ta-peer-card-actions">
-                      <button type="button" className="ta-mini-btn ta-danger" onClick={() => onRequestDismatch(p.peerId, p.displayName)}>
-                        {t('sidebar.dismatch')}
+                      <button type="button" className="ta-icon-btn" aria-label={t('common.copy')} onClick={handleCopyCode}>
+                        <IconCopyOutlineRegular size={12} />
                       </button>
                     </div>
                   </div>
-                );
-              })
-            )}
-          </div>
+                </div>
+              )}
 
-          <div className="ta-settings-list-block">
-            <div className="ta-subhead">{t('sidebar.discovered')}</div>
-            {discoveredFiltered.length === 0 ? (
-              <div className="ta-empty-hint">{t('sidebar.noDiscovered')}</div>
-            ) : (
-              discoveredFiltered.map((d) => {
-                const endpoint = `${d.host}:${d.port}`;
-                const isTailnet = d.source === 'tailnet';
-                const badgeText = isTailnet
-                  ? (d.sameAccount ? t('sidebar.sameAccount') : t('sidebar.shared'))
-                  : d.source === 'lan-mdns'
-                    ? t('sidebar.lan')
-                    : 'manual';
-                const dotState = isTailnet ? (d.tailagentReachable ? 'done' : d.online ? 'warning' : 'idle') : 'done';
-                return (
-                  <div key={d.key} className="ta-peer-card" data-testid={`ta-discovered-${d.key}`}>
-                    <div className="ta-peer-card-head">
-                      <span className="ta-peer-card-name">
-                        <StateDot state={dotState} size={7} />
-                        <span>{d.displayName}</span>
-                      </span>
-                      <Tag tone={isTailnet && d.sameAccount ? 'info' : 'neutral'}>{badgeText}</Tag>
-                    </div>
-                    <div className="ta-peer-card-meta">
-                      {endpoint}{d.agentHandle ? ` · @${d.agentHandle}` : ''}
-                    </div>
-                    <div className="ta-peer-card-actions">
-                      {isTailnet && d.tailagentReachable ? (
-                        <button type="button" className="ta-mini-btn ta-primary" onClick={() => onMatchTailnet(endpoint, d.displayName)}>
-                          {t('sidebar.match')}
-                        </button>
-                      ) : isTailnet ? (
-                        <span className="ta-peer-status-hint">
-                          {d.online ? formatTemplate(t('sidebar.tailagentNotRunning'), { port: d.port }) : t('common.offline')}
+              {snapshot && snapshot.pendingMatches.length > 0 && (
+                <div className="ta-settings-list-block">
+                  <div className="ta-subhead">{t('sidebar.pending')}</div>
+                  {snapshot.pendingMatches.map((p) => (
+                    <div key={p.peerId} className="ta-peer-card">
+                      <div className="ta-peer-card-head">
+                        <span className="ta-peer-card-name">
+                          <StateDot state={p.tombstoned ? 'error' : 'warning'} size={7} />
+                          <span>{p.displayName}</span>
                         </span>
-                      ) : (
-                        <button type="button" className="ta-mini-btn" onClick={() => onOpenPairing('lan', endpoint)}>
-                          {t('sidebar.joinWithCode')}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-
-          {snapshot && snapshot.tombstones.length > 0 && (
-            <div style={{ marginTop: 8 }}>
-              <button type="button" className="ta-collapse-btn" onClick={() => setTombstonesOpen((v) => !v)}>
-                {tombstonesOpen ? <IconChevronDownOutlineRegular size={12} /> : <IconChevronRightOutlineRegular size={12} />}
-                <span>{formatTemplate(t('sidebar.tombstones'), { count: snapshot.tombstones.length })}</span>
-              </button>
-              {tombstonesOpen && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
-                  <div className="ta-empty-hint">{t('sidebar.tombstoneHint')}</div>
-                  {snapshot.tombstones.map((tb) => (
-                    <div key={tb.peerId} className="ta-tombstone-row">
-                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 4 }}>
-                        <span className="ta-mono-muted">{tb.peerId}</span>
-                        <Tag tone="danger">{t('sidebar.dismatchedBadge')}</Tag>
+                        <Tag tone={p.tombstoned ? 'danger' : 'warning'}>
+                          {p.tombstoned ? t('sidebar.dismatchedBadge') : t('sidebar.pendingBadge')}
+                        </Tag>
                       </div>
-                      <div style={{ opacity: 0.8 }}>{tb.reason}</div>
+                      <div className="ta-peer-card-meta">@{p.agentHandle} · {p.tailscaleLogin || p.endpoint}</div>
+                      <div className="ta-peer-card-actions">
+                        <button type="button" className="ta-mini-btn ta-primary" onClick={() => onApprovePending(p.peerId)}>
+                          {t('sidebar.approve')}
+                        </button>
+                        <button type="button" className="ta-mini-btn ta-danger" onClick={() => onRequestDismatch(p.peerId, p.displayName)}>
+                          {t('sidebar.block')}
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
               )}
-            </div>
-          )}
-        </section>
 
-        {/* 4. Playbooks */}
-        <section className="ta-card" data-testid="ta-settings-playbooks">
-          <div className="ta-card-head-row">
-            <div>
-              <div className="ta-card-title">{t('settings.playbooksTitle')}</div>
-              <div className="ta-card-desc">
-                {playbooks?.available ?? snapshot?.playbooksSummary?.available
-                  ? formatTemplate(t('settings.playbooksAvailable'), {
-                      count: playbooks?.count ?? snapshot?.playbooksSummary?.count ?? 0,
-                    })
-                  : t('settings.playbooksUnavailable')}
+              <div className="ta-settings-list-block">
+                <div className="ta-subhead">{t('sidebar.matched')}</div>
+                {!snapshot || snapshot.peers.length === 0 ? (
+                  <div className="ta-empty-hint">{t('sidebar.noMatched')}</div>
+                ) : (
+                  snapshot.peers.map((p) => {
+                    const trustLabel =
+                      p.trustSource === 'lan-code'
+                        ? t('sidebar.lan')
+                        : p.sameAccount
+                          ? t('sidebar.sameAccount')
+                          : t('sidebar.shared');
+                    return (
+                      <div key={p.peerId} className="ta-peer-card" data-testid={`ta-peer-${p.peerId}`}>
+                        <div className="ta-peer-card-head">
+                          <span className="ta-peer-card-name">
+                            <StateDot state={p.connected ? 'done' : 'idle'} size={7} />
+                            <span>{p.displayName}</span>
+                          </span>
+                          <Tag tone={p.trustSource === 'lan-code' ? 'neutral' : p.sameAccount ? 'info' : 'warning'}>
+                            {trustLabel}
+                          </Tag>
+                        </div>
+                        <div className="ta-peer-card-meta">
+                          @{p.agentHandle} · {p.connected ? t('common.online') : t('common.offline')}
+                        </div>
+                        <div className="ta-peer-card-actions">
+                          <button type="button" className="ta-mini-btn ta-danger" onClick={() => onRequestDismatch(p.peerId, p.displayName)}>
+                            {t('sidebar.dismatch')}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
               </div>
-            </div>
-            <Button
-              variant="outline"
-              size="sm"
-              icon={<IconRefreshOutlineRegular size={13} />}
-              onClick={() => void onRefreshPlaybooks()}
-            >
-              {t('common.refresh')}
-            </Button>
-          </div>
 
-          {playbooks?.available && (
-            <>
-              <Input
-                value={pbFilter}
-                placeholder={t('settings.playbooksFilterPlaceholder')}
-                onChange={(e) => setPbFilter(e.target.value)}
-              />
-              <div className="ta-playbook-list">
-                {filteredPlaybooks.map((pb) => (
-                  <div key={pb.name} className="ta-playbook-row">
-                    <div className="ta-playbook-row-head">
-                      <strong>{pb.name}</strong>
-                      <span className="ta-mono-muted">{pb.category}</span>
-                      <span className="ta-mono-muted" style={{ marginLeft: 'auto' }}>
-                        {pb.classification.mutationMode} · {pb.classification.workspacePolicy}
-                      </span>
+              <div className="ta-settings-list-block">
+                <div className="ta-subhead">{t('sidebar.discovered')}</div>
+                {discoveredFiltered.length === 0 ? (
+                  <div className="ta-empty-hint">{t('sidebar.noDiscovered')}</div>
+                ) : (
+                  discoveredFiltered.map((d) => {
+                    const endpoint = `${d.host}:${d.port}`;
+                    const isTailnet = d.source === 'tailnet';
+                    const badgeText = isTailnet
+                      ? (d.sameAccount ? t('sidebar.sameAccount') : t('sidebar.shared'))
+                      : d.source === 'lan-mdns'
+                        ? t('sidebar.lan')
+                        : 'manual';
+                    const dotState = isTailnet ? (d.tailagentReachable ? 'done' : d.online ? 'warning' : 'idle') : 'done';
+                    return (
+                      <div key={d.key} className="ta-peer-card" data-testid={`ta-discovered-${d.key}`}>
+                        <div className="ta-peer-card-head">
+                          <span className="ta-peer-card-name">
+                            <StateDot state={dotState} size={7} />
+                            <span>{d.displayName}</span>
+                          </span>
+                          <Tag tone={isTailnet && d.sameAccount ? 'info' : 'neutral'}>{badgeText}</Tag>
+                        </div>
+                        <div className="ta-peer-card-meta">
+                          {endpoint}{d.agentHandle ? ` · @${d.agentHandle}` : ''}
+                        </div>
+                        <div className="ta-peer-card-actions">
+                          {isTailnet && d.tailagentReachable ? (
+                            <button type="button" className="ta-mini-btn ta-primary" onClick={() => onMatchTailnet(endpoint, d.displayName)}>
+                              {t('sidebar.match')}
+                            </button>
+                          ) : isTailnet ? (
+                            <span className="ta-peer-status-hint">
+                              {d.online ? formatTemplate(t('sidebar.tailagentNotRunning'), { port: d.port }) : t('common.offline')}
+                            </span>
+                          ) : (
+                            <button type="button" className="ta-mini-btn" onClick={() => onOpenPairing('lan', endpoint)}>
+                              {t('sidebar.joinWithCode')}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {snapshot && snapshot.tombstones.length > 0 && (
+                <div style={{ marginTop: 8 }}>
+                  <button type="button" className="ta-collapse-btn" onClick={() => setTombstonesOpen((v) => !v)}>
+                    {tombstonesOpen ? <IconChevronDownOutlineRegular size={12} /> : <IconChevronRightOutlineRegular size={12} />}
+                    <span>{formatTemplate(t('sidebar.tombstones'), { count: snapshot.tombstones.length })}</span>
+                  </button>
+                  {tombstonesOpen && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
+                      <div className="ta-empty-hint">{t('sidebar.tombstoneHint')}</div>
+                      {snapshot.tombstones.map((tb) => (
+                        <div key={tb.peerId} className="ta-tombstone-row">
+                          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 4 }}>
+                            <span className="ta-mono-muted">{tb.peerId}</span>
+                            <Tag tone="danger">{t('sidebar.dismatchedBadge')}</Tag>
+                          </div>
+                          <div style={{ opacity: 0.8 }}>{tb.reason}</div>
+                        </div>
+                      ))}
                     </div>
-                    <div className="ta-playbook-row-desc">{pb.title} — {pb.summary}</div>
-                  </div>
-                ))}
+                  )}
+                </div>
+              )}
+            </section>
+
+            <FleetView
+              embedded
+              snapshot={snapshot}
+              fleet={fleet}
+              t={t}
+              onRefresh={onRefreshFleet}
+              onRegisterRepo={onRegisterRepo}
+              onRefreshProject={onRefreshProject}
+              onJumpToTask={onJumpToTask}
+              onStopTask={onStopTask}
+              onTriggerBlindReview={onTriggerBlindReview}
+              onRunGcAudit={onRunGcAudit}
+              onConfirmGcCleanup={onConfirmGcCleanup}
+              onDismissGcAudit={onDismissGcAudit}
+              onInspectMergeStack={onInspectMergeStack}
+              onExecuteTaskMerge={onExecuteTaskMerge}
+              onExecuteMergeStack={onExecuteMergeStack}
+            />
+          </div>
+        )}
+
+        {activeTab === 'models' && (
+          <div className="ta-settings-pane" role="tabpanel">
+            <section className="ta-card">
+              <div className="ta-card-title">{t('settings.identityTitle')}</div>
+              <div className="ta-form-two-col">
+                <div className="ta-field">
+                  <label className="ta-field-label" htmlFor="ta-set-display-name">{t('modal.profile.displayNameLabel')}</label>
+                  <Input
+                    id="ta-set-display-name"
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                  />
+                </div>
+                <div className="ta-field">
+                  <label className="ta-field-label" htmlFor="ta-set-handle">{t('modal.profile.agentHandleLabel')}</label>
+                  <Input
+                    id="ta-set-handle"
+                    value={agentHandle}
+                    onChange={(e) => setAgentHandle(e.target.value)}
+                  />
+                </div>
               </div>
-            </>
-          )}
-        </section>
+              <div className="ta-card-footer-row">
+                <span className="ta-mono-muted">
+                  {snapshot ? `${snapshot.self.peerId} · :${snapshot.self.peerPort} · v${snapshot.self.pluginVersion ?? '0.8.2'}` : ''}
+                </span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={savingProfile || !displayName.trim() || !agentHandle.trim()}
+                  onClick={() => void handleSaveIdentity()}
+                >
+                  {t('modal.profile.save')}
+                </Button>
+              </div>
+            </section>
+
+            <section className="ta-card">
+              <div className="ta-card-title">{t('settings.defaultsTitle')}</div>
+
+              <div className="ta-field">
+                <span className="ta-field-label">{t('settings.permissionPresetLabel')}</span>
+                <div className="ta-seg-row">
+                  {PERMISSION_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      data-testid={`ta-perm-${preset}`}
+                      className={`ta-seg-btn${permPreset === preset ? ' ta-active' : ''}`}
+                      onClick={() => setPermPreset(preset)}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="ta-form-two-col">
+                <div className="ta-field">
+                  <label className="ta-field-label" htmlFor="ta-set-mouth-provider">{t('settings.mouthProviderLabel')}</label>
+                  <Input
+                    id="ta-set-mouth-provider"
+                    value={mouthProvider}
+                    placeholder="deepseek-official"
+                    onChange={(e) => setMouthProvider(e.target.value)}
+                  />
+                </div>
+                <div className="ta-field">
+                  <label className="ta-field-label" htmlFor="ta-set-mouth-model">{t('settings.mouthModelLabel')}</label>
+                  <Input
+                    id="ta-set-mouth-model"
+                    data-testid="ta-settings-mouth-model"
+                    value={mouthModel}
+                    placeholder={t('settings.mouthModelPlaceholder')}
+                    onChange={(e) => setMouthModel(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="ta-form-two-col">
+                <div className="ta-field">
+                  <label className="ta-field-label" htmlFor="ta-set-brain-model">{t('settings.brainModelLabel')}</label>
+                  <div className="ta-inline-pair">
+                    <Input value={brainCli} onChange={(e) => setBrainCli(e.target.value)} />
+                    <Input id="ta-set-brain-model" value={brainModel} onChange={(e) => setBrainModel(e.target.value)} />
+                  </div>
+                </div>
+                <div className="ta-field">
+                  <label className="ta-field-label" htmlFor="ta-set-hand-model">{t('settings.handModelLabel')}</label>
+                  <div className="ta-inline-pair">
+                    <Input value={handCli} onChange={(e) => setHandCli(e.target.value)} />
+                    <Input id="ta-set-hand-model" value={handModel} onChange={(e) => setHandModel(e.target.value)} />
+                  </div>
+                </div>
+              </div>
+
+              <div className="ta-card-footer-row">
+                <span className="ta-mono-muted">
+                  {snapshot?.handRunners?.length
+                    ? formatTemplate(t('fleet.settingsRunners'), { runners: snapshot.handRunners.join(', ') })
+                    : ''}
+                </span>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  data-testid="ta-settings-save-defaults"
+                  disabled={savingDefaults}
+                  onClick={() => void handleSaveDefaults()}
+                >
+                  {t('settings.saveDefaults')}
+                </Button>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {activeTab === 'workspace' && (
+          <div className="ta-settings-pane" role="tabpanel">
+            <section className="ta-card" data-testid="ta-settings-room-workspaces">
+              <div className="ta-card-head-row">
+                <div className="ta-settings-ws-title-group">
+                  <div className="ta-card-title">{t('settings.roomWorkspacesTitle')}</div>
+                  {rooms.length > 1 && targetRoom ? (
+                    <select
+                      className="ta-settings-room-select"
+                      data-testid="ta-settings-room-select"
+                      value={targetRoom.roomId}
+                      aria-label={t('sidebar.rooms')}
+                      onChange={(e) => onSelectRoom(e.target.value)}
+                    >
+                      {rooms.map((item) => (
+                        <option key={item.roomId} value={item.roomId}>
+                          #{item.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : targetRoom ? (
+                    <span className="ta-settings-room-pill">#{targetRoom.name}</span>
+                  ) : null}
+                </div>
+                {targetRoom && !isGuestInTargetRoom && targetRoom.closedAt === null && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    data-testid="ta-add-workspace-btn"
+                    icon={<IconPlusOutlineRegular size={13} />}
+                    onClick={() => onOpenBindWorkspace(targetRoom.roomId)}
+                  >
+                    {t('sidebar.addWorkspace')}
+                  </Button>
+                )}
+              </div>
+
+              {!targetRoom ? (
+                <div className="ta-empty-hint">{t('settings.roomWorkspacesNoRoom')}</div>
+              ) : targetRoomWorkspaces.length === 0 ? (
+                <div className="ta-empty-hint">{t('sidebar.noWorkspaces')}</div>
+              ) : (
+                <div className="ta-settings-ws-list">
+                  {targetRoomWorkspaces.map((binding) => (
+                    <div
+                      key={binding.workspaceId}
+                      className="ta-settings-ws-row"
+                      data-testid={`ta-settings-ws-${binding.workspaceId}`}
+                    >
+                      <IconFolderOpenOutlineRegular size={15} />
+                      <div className="ta-settings-ws-body">
+                        <div className="ta-settings-ws-top">
+                          <span className="ta-settings-ws-name">{binding.projectName}</span>
+                          <span className="ta-mono-muted">
+                            {binding.workspace.kind} · {binding.workspace.branch ?? 'detached'}
+                          </span>
+                          {binding.workspace.isDirty && (
+                            <span
+                              className="ta-ws-dirty-dot"
+                              title={formatTemplate(t('sidebar.wsDirty'), { count: binding.workspace.dirtyCount })}
+                            />
+                          )}
+                        </div>
+                        <div className="ta-settings-ws-path" title={binding.workspace.path}>
+                          {binding.workspace.path}
+                        </div>
+                      </div>
+                      {!isGuestInTargetRoom && (
+                        <button
+                          type="button"
+                          className="ta-icon-btn"
+                          aria-label={t('sidebar.unbindWorkspace')}
+                          onClick={() => onUnbindWorkspace(targetRoom.roomId, binding.workspaceId)}
+                        >
+                          <IconTrashOutlineRegular size={13} />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            <section className="ta-card">
+              <div className="ta-card-title">{t('settings.workspaceRootLabel')}</div>
+              <div className="ta-field">
+                <Input
+                  id="ta-set-ws-root"
+                  data-testid="ta-settings-ws-root"
+                  value={wsRoot}
+                  placeholder={t('settings.workspaceRootPlaceholder')}
+                  onChange={(e) => setWsRoot(e.target.value)}
+                />
+              </div>
+              <div className="ta-card-footer-row">
+                <span className="ta-mono-muted">{t('settings.defaultsDesc')}</span>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={savingDefaults}
+                  onClick={() => void handleSaveDefaults()}
+                >
+                  {t('settings.saveDefaults')}
+                </Button>
+              </div>
+            </section>
+
+            <section className="ta-card" data-testid="ta-settings-playbooks">
+              <div className="ta-card-head-row">
+                <div>
+                  <div className="ta-card-title">{t('settings.playbooksTitle')}</div>
+                  <div className="ta-card-desc">
+                    {playbooks?.available ?? snapshot?.playbooksSummary?.available
+                      ? formatTemplate(t('settings.playbooksAvailable'), {
+                          count: playbooks?.count ?? snapshot?.playbooksSummary?.count ?? 0,
+                        })
+                      : t('settings.playbooksUnavailable')}
+                  </div>
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  icon={<IconRefreshOutlineRegular size={13} />}
+                  onClick={() => void onRefreshPlaybooks()}
+                >
+                  {t('common.refresh')}
+                </Button>
+              </div>
+
+              {playbooks?.available && (
+                <>
+                  <Input
+                    value={pbFilter}
+                    placeholder={t('settings.playbooksFilterPlaceholder')}
+                    onChange={(e) => setPbFilter(e.target.value)}
+                  />
+                  <div className="ta-playbook-list">
+                    {filteredPlaybooks.map((pb) => (
+                      <div key={pb.name} className="ta-playbook-row">
+                        <div className="ta-playbook-row-head">
+                          <strong>{pb.name}</strong>
+                          <span className="ta-mono-muted">{pb.category}</span>
+                          <span className="ta-mono-muted" style={{ marginLeft: 'auto' }}>
+                            {pb.classification.mutationMode} · {pb.classification.workspacePolicy}
+                          </span>
+                        </div>
+                        <div className="ta-playbook-row-desc">{pb.title} — {pb.summary}</div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </section>
+          </div>
+        )}
       </div>
     </main>
   );

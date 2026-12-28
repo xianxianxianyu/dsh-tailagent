@@ -28,6 +28,8 @@ import {
   TailAgentError,
   type NodeAgentSettings,
   type PeerId,
+  type RoomId,
+  type RoomWakeEpochRecord,
   type TailAgentNode,
   type TaskId,
 } from '@tailagent/core';
@@ -36,9 +38,15 @@ import {
   TAILAGENT_EVENTS_PATH,
   TAILAGENT_RPC_PATH,
   TAILAGENT_UPLOAD_PATH,
+  type ForkRoomToLocalResult,
   type TailAgentRpcAction,
   type TailAgentRpcEnvelope,
 } from './shared/api.ts';
+
+export interface RoomContextController {
+  resetRoomContext(roomId: RoomId): Promise<RoomWakeEpochRecord>;
+  forkRoomToLocal(roomId: RoomId): Promise<ForkRoomToLocalResult>;
+}
 
 function jsonEnvelope<T>(status: number, body: TailAgentRpcEnvelope<T>): Response {
   return new Response(JSON.stringify(body), {
@@ -62,7 +70,12 @@ function parsePeerIds(raw: unknown): PeerId[] {
   return result;
 }
 
-async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payload: unknown): Promise<unknown> {
+async function dispatchRpc(
+  node: TailAgentNode,
+  action: TailAgentRpcAction,
+  payload: unknown,
+  roomContext?: RoomContextController,
+): Promise<unknown> {
   const input = isRecord(payload) ? payload : {};
 
   switch (action) {
@@ -779,6 +792,36 @@ async function dispatchRpc(node: TailAgentNode, action: TailAgentRpcAction, payl
     case 'handRunnersList':
       return node.listHandRunners();
 
+    case 'tailagent.room.resetContext':
+    case 'roomResetContext': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      if (roomContext) {
+        return roomContext.resetRoomContext(input.roomId);
+      }
+      const room = node.listRooms().find((r) => r.roomId === input.roomId);
+      if (!room) {
+        throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${input.roomId}`, 404);
+      }
+      return node.advanceRoomWakeEpoch(input.roomId, {
+        reason: 'manual_reset',
+        summary: null,
+        cursorSeq: Math.max(0, room.nextSeq - 1),
+      });
+    }
+
+    case 'tailagent.room.forkToLocal':
+    case 'roomForkToLocal': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      if (!roomContext) {
+        throw new TailAgentError('DSH_AGENTS_UNAVAILABLE', 'DSH agent service is unavailable on this node', 503);
+      }
+      return roomContext.forkRoomToLocal(input.roomId);
+    }
+
     default:
       throw new TailAgentError('UNKNOWN_ACTION', `Unknown TailAgent RPC action: ${String(action)}`, 404);
   }
@@ -846,6 +889,10 @@ const VALID_ACTIONS = new Set<string>([
   'mergeTaskExecute',
   'mergeStackExecute',
   'handRunnersList',
+  'tailagent.room.resetContext',
+  'roomResetContext',
+  'tailagent.room.forkToLocal',
+  'roomForkToLocal',
 ]);
 
 const MAX_RPC_BODY_BYTES = 512 * 1024;
@@ -855,7 +902,11 @@ const MAX_RPC_BODY_BYTES = 512 * 1024;
  * `@deepseek-ai/dsh-client-connection`, working identically in both `dsh web`
  * and `dsh desktop` (`dsh-app://`).
  */
-export function mountTailAgentApiRoutes(ctx: Context, node: TailAgentNode): () => void {
+export function mountTailAgentApiRoutes(
+  ctx: Context,
+  node: TailAgentNode,
+  roomContext?: RoomContextController,
+): () => void {
   const encoder = new TextEncoder();
   const activeStreams = new Set<() => void>();
 
@@ -882,7 +933,7 @@ export function mountTailAgentApiRoutes(ctx: Context, node: TailAgentNode): () =
         if (!isRecord(parsed) || typeof parsed.action !== 'string' || !VALID_ACTIONS.has(parsed.action)) {
           throw new TailAgentError('INVALID_ACTION', 'A valid TailAgent RPC action is required', 400);
         }
-        const data = await dispatchRpc(node, parsed.action as TailAgentRpcAction, parsed.payload);
+        const data = await dispatchRpc(node, parsed.action as TailAgentRpcAction, parsed.payload, roomContext);
         return jsonEnvelope(200, { ok: true, data });
       } catch (err) {
         if (err instanceof TailAgentError) {

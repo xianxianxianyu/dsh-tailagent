@@ -17,11 +17,22 @@ export { registerMouthTools };
 
 export const WAKE_SESSION_PREFIX = 'tailagent-';
 
+const WAKE_EPOCH_SUFFIX_PATTERN = /-e([0-9]+)$/;
+
 export function isTailAgentWakeSessionId(sessionId: string | undefined): boolean {
   if (typeof sessionId !== 'string' || !sessionId.startsWith(WAKE_SESSION_PREFIX)) {
     return false;
   }
-  return isRoomId(sessionId.slice(WAKE_SESSION_PREFIX.length));
+  const body = sessionId.slice(WAKE_SESSION_PREFIX.length);
+  const epochMatch = WAKE_EPOCH_SUFFIX_PATTERN.exec(body);
+  if (epochMatch) {
+    const epochStr = epochMatch[1] ?? '';
+    if (!/^[1-9]\d*$/.test(epochStr)) {
+      return false;
+    }
+    return isRoomId(body.slice(0, epochMatch.index));
+  }
+  return isRoomId(body);
 }
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };

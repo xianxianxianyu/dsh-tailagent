@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { parseAgentExecutionTrace, parseRoomAttachments } from './protocol.ts';
 import { sanitizeStoredNodeSettings, WorkspaceTaskStore } from './workspace-store.ts';
 import {
+  formatRoomWakeSessionId,
   formatTaShareLink,
   getMemberDevicePeerIds,
   isGuestAgentPolicy,
@@ -20,6 +21,7 @@ import {
   parsePeerId,
   parseRoomId,
   sanitizeAgentExecutionTrace,
+  TailAgentError,
   type AgentExecutionTrace,
   type AgentWakeApprovalRecord,
   type AgentWakeApprovalStatus,
@@ -46,6 +48,7 @@ import {
   type RoomKnockStatus,
   type RoomMember,
   type RoomMessage,
+  type RoomWakeEpochRecord,
   type SenderKind,
   type TrustSource,
 } from './types.ts';
@@ -545,6 +548,19 @@ export class TailAgentStorage {
         last_read_seq INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (room_id, agent_member_id),
+        FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS room_wake_epochs (
+        room_id TEXT PRIMARY KEY,
+        epoch INTEGER NOT NULL DEFAULT 1,
+        session_id TEXT NOT NULL,
+        last_cursor_seq INTEGER NOT NULL DEFAULT 0,
+        rotated_at INTEGER NOT NULL,
+        last_wake_at INTEGER,
+        surface_tokens INTEGER NOT NULL DEFAULT 0,
+        summary TEXT,
+        rotation_reason TEXT,
         FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
       );
 
@@ -1866,6 +1882,114 @@ export class TailAgentStorage {
         last_read_seq = MAX(agent_cursors.last_read_seq, excluded.last_read_seq),
         updated_at = excluded.updated_at
     `).run(roomId, agentMemberId, lastReadSeq, updatedAt);
+  }
+
+  private rowToRoomWakeEpoch(row: unknown): RoomWakeEpochRecord {
+    if (!isRecord(row)) throw new Error('Invalid room_wake_epochs row');
+    const roomId = parseRoomId(row.room_id);
+    const epoch = Math.max(1, Math.floor(asNumber(row.epoch, 1)));
+    const rawLastWakeAt = row.last_wake_at;
+    return {
+      roomId,
+      epoch,
+      sessionId: asString(row.session_id) || formatRoomWakeSessionId(roomId, epoch),
+      lastCursorSeq: Math.max(0, Math.floor(asNumber(row.last_cursor_seq, 0))),
+      rotatedAt: asNumber(row.rotated_at, 0),
+      lastWakeAt: typeof rawLastWakeAt === 'number' && Number.isFinite(rawLastWakeAt) ? rawLastWakeAt : null,
+      surfaceTokens: Math.max(0, Math.floor(asNumber(row.surface_tokens, 0))),
+      summary: asNullableString(row.summary),
+      rotationReason: asNullableString(row.rotation_reason),
+    };
+  }
+
+  getRoomWakeEpoch(roomId: RoomId, nowMs = Date.now()): RoomWakeEpochRecord {
+    if (!this.getRoom(roomId)) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${roomId}`, 404);
+    }
+    this.db.prepare(`
+      INSERT OR IGNORE INTO room_wake_epochs (
+        room_id, epoch, session_id, last_cursor_seq, rotated_at,
+        last_wake_at, surface_tokens, summary, rotation_reason
+      ) VALUES (?, 1, ?, 0, ?, NULL, 0, NULL, NULL)
+    `).run(roomId, formatRoomWakeSessionId(roomId, 1), nowMs);
+    const row = this.db.prepare('SELECT * FROM room_wake_epochs WHERE room_id = ?').get(roomId);
+    return this.rowToRoomWakeEpoch(row);
+  }
+
+  advanceRoomWakeEpoch(
+    roomId: RoomId,
+    input: {
+      readonly reason: string;
+      readonly summary?: string | null;
+      readonly cursorSeq?: number;
+      readonly nowMs?: number;
+    },
+  ): RoomWakeEpochRecord {
+    const nowMs = input.nowMs ?? Date.now();
+    return this.withTransaction(() => {
+      const current = this.getRoomWakeEpoch(roomId, nowMs);
+      const nextEpoch = current.epoch + 1;
+      const nextSessionId = formatRoomWakeSessionId(roomId, nextEpoch);
+      const nextSummary = input.summary !== undefined ? input.summary : null;
+      const nextCursorSeq = input.cursorSeq !== undefined
+        ? Math.max(0, Math.floor(input.cursorSeq))
+        : current.lastCursorSeq;
+      this.db.prepare(`
+        UPDATE room_wake_epochs
+        SET epoch = ?,
+            session_id = ?,
+            last_cursor_seq = ?,
+            rotated_at = ?,
+            last_wake_at = NULL,
+            surface_tokens = 0,
+            summary = ?,
+            rotation_reason = ?
+        WHERE room_id = ?
+      `).run(nextEpoch, nextSessionId, nextCursorSeq, nowMs, nextSummary, input.reason, roomId);
+      const row = this.db.prepare('SELECT * FROM room_wake_epochs WHERE room_id = ?').get(roomId);
+      return this.rowToRoomWakeEpoch(row);
+    });
+  }
+
+  updateRoomWakeEpochMetrics(
+    roomId: RoomId,
+    input: {
+      readonly lastWakeAt?: number | null;
+      readonly surfaceTokens?: number;
+      readonly lastCursorSeq?: number;
+      readonly nowMs?: number;
+    },
+  ): RoomWakeEpochRecord {
+    const nowMs = input.nowMs ?? Date.now();
+    return this.withTransaction(() => {
+      const current = this.getRoomWakeEpoch(roomId, nowMs);
+      const nextLastWakeAt = input.lastWakeAt !== undefined ? input.lastWakeAt : current.lastWakeAt;
+      const nextSurfaceTokens = input.surfaceTokens !== undefined && Number.isFinite(input.surfaceTokens)
+        ? Math.max(0, Math.floor(input.surfaceTokens))
+        : current.surfaceTokens;
+      const nextCursorSeq = input.lastCursorSeq !== undefined && Number.isFinite(input.lastCursorSeq)
+        ? Math.max(current.lastCursorSeq, Math.floor(input.lastCursorSeq))
+        : current.lastCursorSeq;
+      this.db.prepare(`
+        UPDATE room_wake_epochs
+        SET last_wake_at = ?,
+            surface_tokens = ?,
+            last_cursor_seq = ?
+        WHERE room_id = ?
+      `).run(nextLastWakeAt, nextSurfaceTokens, nextCursorSeq, roomId);
+      const row = this.db.prepare('SELECT * FROM room_wake_epochs WHERE room_id = ?').get(roomId);
+      return this.rowToRoomWakeEpoch(row);
+    });
+  }
+
+  listRoomWakeEpochs(): Record<string, RoomWakeEpochRecord> {
+    const rows = this.db.prepare('SELECT * FROM room_wake_epochs').all();
+    const out: Record<string, RoomWakeEpochRecord> = {};
+    for (const row of rows) {
+      const record = this.rowToRoomWakeEpoch(row);
+      out[record.roomId] = record;
+    }
+    return out;
   }
 
   close(): void {

@@ -10,12 +10,10 @@ import {
 } from 'react';
 import {
   Button,
-  IconChecklistOutlineRegular,
   IconCloseOutlineRegular,
   IconCopyOutlineRegular,
-  IconPanelLeftOutlineRegular,
+  IconEllipsisOutlineRegular,
   IconPlusOutlineRegular,
-  IconUsersOutlineRegular,
   IconWarningOutlineRegular,
   Pill,
   Tag,
@@ -37,6 +35,7 @@ import {
   type RoomKnockRecord,
   type RoomMember,
   type RoomMessage,
+  type RoomWakeEpochRecord,
   type TailAgentStateSnapshot,
 } from '../../shared/api.ts';
 import type { ParsedMermaidGraph, ParsedMermaidNode } from '../../shared/playbook-mermaid.ts';
@@ -66,18 +65,18 @@ import {
   shouldGroupMessage,
 } from '../utils.ts';
 import { ChainOfThoughtCard } from './ChainOfThoughtCard.tsx';
-import { MembersPopover } from './MembersPopover.tsx';
+import { LocalContextPopover } from './LocalContextPopover.tsx';
 import { MessageBody } from './MessageBody.tsx';
 import { SlashCommandPalette, type SlashPaletteHandle } from './SlashCommandPalette.tsx';
 
 interface ChatPaneProps {
   readonly snapshot: TailAgentStateSnapshot | null;
   readonly room: Room | null;
+  readonly roomContext: RoomWakeEpochRecord | null;
   readonly messages: readonly RoomMessage[];
   readonly workingAgents: readonly AgentStatusEvent[];
   readonly loadingMessages: boolean;
   readonly memberDrawerOpen: boolean;
-  readonly sidebarCollapsed: boolean;
   readonly taskCount: number;
   readonly playbooks: PlaybookListResult | null;
   readonly playbookDetailByName: Readonly<Record<string, PlaybookDetail>>;
@@ -94,15 +93,8 @@ interface ChatPaneProps {
     readonly graph: ParsedMermaidGraph | null;
     readonly goalText: string;
   }) => Promise<void>;
-  readonly onOpenMobileSidebar: () => void;
-  readonly onToggleSidebar: () => void;
-  readonly onToggleDrawer: () => void;
   readonly onOpenCreateRoom: () => void;
-  readonly onOpenInvite: (tab?: 'tailnet' | 'lan') => void;
   readonly onOpenCloseRoom: () => void;
-  readonly onRequestDismatch: (peerId: string, name: string) => void;
-  readonly onKickGuest: (roomId: string, peerId: string) => void;
-  readonly onPromoteGuest: (roomId: string, peerId: string) => void;
   readonly onChangeGuestPolicy: (roomId: string, policy: GuestAgentPolicy) => Promise<void>;
   readonly onRevokeInvite: (inviteId: string) => Promise<void>;
   readonly onApproveKnock: (knockId: string) => Promise<void>;
@@ -111,6 +103,8 @@ interface ChatPaneProps {
   readonly onDenyAgentWake: (approvalId: string) => Promise<void>;
   readonly onCopied: () => void;
   readonly onSendMessage: (roomId: string, content: string, attachments?: readonly RoomAttachment[]) => Promise<void>;
+  readonly onResetContext: (roomId: string) => Promise<void>;
+  readonly onForkToLocal: (roomId: string) => Promise<void>;
   readonly onStopAgentTurn: (roomId: string, agentMemberId: string, agentHandle: string) => Promise<void>;
   readonly onDecideToolApproval: (
     roomId: string,
@@ -187,12 +181,12 @@ function detectMentionQuery(text: string, cursor: number): MentionQueryState | n
 export function ChatPane({
   snapshot,
   room,
+  roomContext,
   messages,
   workingAgents,
   loadingMessages,
-  memberDrawerOpen,
-  sidebarCollapsed,
-  taskCount,
+  memberDrawerOpen: _memberDrawerOpen,
+  taskCount: _taskCount,
   playbooks,
   playbookDetailByName,
   playbookUsage,
@@ -202,15 +196,8 @@ export function ChatPane({
   onLoadPlaybookDetail,
   onRecordPlaybookUsage,
   onDraftTaskFromSlash,
-  onOpenMobileSidebar,
-  onToggleSidebar,
-  onToggleDrawer,
   onOpenCreateRoom,
-  onOpenInvite,
   onOpenCloseRoom,
-  onRequestDismatch,
-  onKickGuest,
-  onPromoteGuest,
   onChangeGuestPolicy,
   onRevokeInvite,
   onApproveKnock,
@@ -219,6 +206,8 @@ export function ChatPane({
   onDenyAgentWake,
   onCopied,
   onSendMessage,
+  onResetContext,
+  onForkToLocal,
   onStopAgentTurn,
   onDecideToolApproval,
 }: ChatPaneProps) {
@@ -229,7 +218,7 @@ export function ChatPane({
   const [slashForceOpen, setSlashForceOpen] = useState(false);
   const [slashDismissedKey, setSlashDismissedKey] = useState<string | null>(null);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
-  const [membersOpen, setMembersOpen] = useState(false);
+  const [contextOpen, setContextOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [pendingAttachments, setPendingAttachments] = useState<readonly PendingAttachment[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
@@ -242,7 +231,7 @@ export function ChatPane({
   const composerWrapRef = useRef<HTMLDivElement>(null);
   const composerCardRef = useRef<HTMLDivElement>(null);
   const slashPaletteRef = useRef<SlashPaletteHandle>(null);
-  const membersAnchorRef = useRef<HTMLDivElement>(null);
+  const contextAnchorRef = useRef<HTMLDivElement>(null);
   const dragDepthRef = useRef(0);
   const pendingSeqRef = useRef(0);
   const objectUrlsRef = useRef<Set<string>>(new Set());
@@ -471,7 +460,7 @@ export function ChatPane({
   }, [insertMentionRequest?.seq, insertMentionRequest?.handle, insertMentionToken]);
 
   useEffect(() => {
-    setMembersOpen(false);
+    setContextOpen(false);
     setSlashForceOpen(false);
     setSlashDismissedKey(null);
     setLightbox(null);
@@ -653,11 +642,15 @@ export function ChatPane({
     setSlashDismissedKey(null);
     setPendingAttachments([]);
     try {
-      await onSendMessage(
-        room.roomId,
-        content,
-        attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
-      );
+      if (content.toLowerCase() === '/reset' && attachmentsToSend.length === 0) {
+        await onResetContext(room.roomId);
+      } else {
+        await onSendMessage(
+          room.roomId,
+          content,
+          attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
+        );
+      }
       for (const item of prevPending) {
         if (item.previewUrl) {
           URL.revokeObjectURL(item.previewUrl);
@@ -672,7 +665,7 @@ export function ChatPane({
       setSending(false);
       textareaRef.current?.focus();
     }
-  }, [room, sending, hasUploadingAttachment, draft, readyAttachments, pendingAttachments, onSendMessage]);
+  }, [room, sending, hasUploadingAttachment, draft, readyAttachments, pendingAttachments, onResetContext, onSendMessage]);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -718,6 +711,11 @@ export function ChatPane({
         return;
       }
       if (e.key === 'Enter' && !e.shiftKey) {
+        if (draft.trim().toLowerCase() === '/reset' && readyAttachments.length === 0) {
+          e.preventDefault();
+          void handleSubmit();
+          return;
+        }
         e.preventDefault();
         slashPaletteRef.current?.confirmInsert();
         return;
@@ -739,28 +737,8 @@ export function ChatPane({
     return (
       <main className="ta-center">
         <div className="ta-room-header">
-          <div className="ta-header-left">
-            <button
-              type="button"
-              className="ta-icon-btn ta-mobile-menu-btn"
-              aria-label={t('room.openSidebar')}
-              onClick={onOpenMobileSidebar}
-            >
-              <IconPanelLeftOutlineRegular size={16} />
-            </button>
-            <Tooltip label={sidebarCollapsed ? t('room.expandSidebar') : t('room.collapseSidebar')} side="bottom">
-              <button
-                type="button"
-                className={`ta-icon-btn ta-desktop-sidebar-toggle${sidebarCollapsed ? ' ta-active' : ''}`}
-                data-testid="ta-toggle-sidebar-btn"
-                aria-label={sidebarCollapsed ? t('room.expandSidebar') : t('room.collapseSidebar')}
-                aria-pressed={sidebarCollapsed}
-                onClick={onToggleSidebar}
-              >
-                <IconPanelLeftOutlineRegular size={15} />
-              </button>
-            </Tooltip>
-            <div className="ta-header-title-wrap">
+          <div className="ta-room-header-inner">
+            <div className="ta-header-left">
               <div className="ta-header-title">{t('nav.title')}</div>
             </div>
           </div>
@@ -776,14 +754,10 @@ export function ChatPane({
     );
   }
 
-  const showHopPill = Boolean(room.circuitBrokenChainId || currentHop >= Math.max(2, maxHops - 2));
-  const hopClass = room.circuitBrokenChainId
-    ? 'ta-hop-pill ta-broken'
-    : currentHop >= Math.max(1, maxHops - 1)
-      ? 'ta-hop-pill ta-warn'
-      : 'ta-hop-pill';
-
-  const ownerPeerInfo = peerBadgeInfo(room.ownerPeerId, snapshot);
+  const showCircuitBrokenPill = Boolean(room.circuitBrokenChainId);
+  const canCyclePolicy = Boolean(
+    isOwner && !isClosed && (activeInvite || room.members.some((m) => m.isGuest)),
+  );
 
   return (
     <main
@@ -794,119 +768,48 @@ export function ChatPane({
       onDrop={handleDrop}
     >
       <div className="ta-room-header">
-        <div className="ta-header-left">
-          <button
-            type="button"
-            className="ta-icon-btn ta-mobile-menu-btn"
-            aria-label={t('room.openSidebar')}
-            onClick={onOpenMobileSidebar}
-          >
-            <IconPanelLeftOutlineRegular size={16} />
-          </button>
-          <Tooltip label={sidebarCollapsed ? t('room.expandSidebar') : t('room.collapseSidebar')} side="bottom">
-            <button
-              type="button"
-              className={`ta-icon-btn ta-desktop-sidebar-toggle${sidebarCollapsed ? ' ta-active' : ''}`}
-              data-testid="ta-toggle-sidebar-btn"
-              aria-label={sidebarCollapsed ? t('room.expandSidebar') : t('room.collapseSidebar')}
-              aria-pressed={sidebarCollapsed}
-              onClick={onToggleSidebar}
-            >
-              <IconPanelLeftOutlineRegular size={15} />
-            </button>
-          </Tooltip>
-          <div className="ta-header-title-wrap">
+        <div className="ta-room-header-inner">
+          <div className="ta-header-left">
             <div className="ta-header-title">
               <span className="ta-hash">#</span>
               <span>{room.name}</span>
             </div>
-            <div className="ta-header-subtitle">
-              {formatTemplate(t('room.membersCount'), { count: room.members.length })}
-              {' · '}
-              {t('common.owner')}: {ownerPeerInfo.machine}
+            <div className="ta-members-popover-anchor" ref={contextAnchorRef}>
+              <Tooltip label={t('room.moreActions')} side="bottom">
+                <button
+                  type="button"
+                  className={`ta-room-more-btn${contextOpen ? ' ta-active' : ''}`}
+                  data-testid="ta-room-more-btn"
+                  aria-label={t('room.moreActions')}
+                  aria-expanded={contextOpen}
+                  aria-haspopup="dialog"
+                  onClick={() => setContextOpen((v) => !v)}
+                >
+                  <IconEllipsisOutlineRegular size={16} />
+                </button>
+              </Tooltip>
+              <LocalContextPopover
+                open={contextOpen}
+                room={room}
+                context={roomContext}
+                anchorRef={contextAnchorRef}
+                canCycleGuestPolicy={canCyclePolicy}
+                guestPolicyLabel={policyLabel(room.guestAgentPolicy)}
+                canCloseRoom={isOwner && !isClosed}
+                t={t}
+                onClose={() => setContextOpen(false)}
+                onResetContext={onResetContext}
+                onForkToLocal={onForkToLocal}
+                onCycleGuestPolicy={cyclePolicy}
+                onOpenCloseRoom={onOpenCloseRoom}
+              />
             </div>
+            {showCircuitBrokenPill && (
+              <Pill className="ta-hop-pill ta-broken">
+                {formatTemplate(t('room.hopStatus'), { hop: currentHop, max: maxHops })}
+              </Pill>
+            )}
           </div>
-        </div>
-        <div className="ta-header-right">
-          {isOwner && !isClosed && (activeInvite || room.members.some((m) => m.isGuest)) && (
-            <Tooltip label={t('room.policyTooltip')} side="bottom">
-              <button
-                type="button"
-                className={`ta-policy-pill ta-policy-${room.guestAgentPolicy}`}
-                data-testid="ta-guest-policy-select"
-                onClick={cyclePolicy}
-              >
-                {policyLabel(room.guestAgentPolicy)}
-              </button>
-            </Tooltip>
-          )}
-          {showHopPill && (
-            <Pill className={hopClass}>
-              {formatTemplate(t('room.hopStatus'), { hop: currentHop, max: maxHops })}
-            </Pill>
-          )}
-          {isOwner && !isClosed && (
-            <Button
-              variant="outline"
-              size="sm"
-              data-testid="ta-invite-btn"
-              icon={<IconPlusOutlineRegular size={13} />}
-              onClick={() => onOpenInvite(activeInvite ? 'lan' : 'tailnet')}
-            >
-              {activeInvite ? t('room.inviteLan') : t('room.invite')}
-            </Button>
-          )}
-          {isOwner && !isClosed && (
-            <Button
-              variant="ghost"
-              size="sm"
-              data-testid="ta-close-room-btn"
-              onClick={onOpenCloseRoom}
-            >
-              {t('room.closeRoom')}
-            </Button>
-          )}
-          <div className="ta-members-popover-anchor" ref={membersAnchorRef}>
-            <Tooltip label={t('room.membersToggle')} side="bottom">
-              <button
-                type="button"
-                className={`ta-drawer-toggle-btn${membersOpen ? ' ta-active' : ''}`}
-                data-testid="ta-toggle-members-btn"
-                aria-label={t('room.membersToggle')}
-                aria-expanded={membersOpen}
-                aria-haspopup="dialog"
-                onClick={() => setMembersOpen((v) => !v)}
-              >
-                <IconUsersOutlineRegular size={14} />
-                <span>{room.members.length}</span>
-              </button>
-            </Tooltip>
-            <MembersPopover
-              open={membersOpen}
-              room={room}
-              snapshot={snapshot}
-              anchorRef={membersAnchorRef}
-              t={t}
-              onClose={() => setMembersOpen(false)}
-              onMention={insertMentionToken}
-              onRequestDismatch={onRequestDismatch}
-              onKickGuest={onKickGuest}
-              onPromoteGuest={onPromoteGuest}
-            />
-          </div>
-          <Tooltip label={t('room.drawerTasks')} side="bottom">
-            <button
-              type="button"
-              className={`ta-drawer-toggle-btn${memberDrawerOpen ? ' ta-active' : ''}`}
-              data-testid="ta-open-tasks-tab"
-              aria-label={t('room.drawerTasks')}
-              aria-pressed={memberDrawerOpen}
-              onClick={onToggleDrawer}
-            >
-              <IconChecklistOutlineRegular size={14} />
-              <span>{taskCount}</span>
-            </button>
-          </Tooltip>
         </div>
       </div>
 
@@ -1017,6 +920,7 @@ export function ChatPane({
 
       <div className="ta-feed-wrap">
         <div className="ta-feed" ref={feedRef} onScroll={handleFeedScroll} data-testid="ta-message-feed">
+          <div className="ta-feed-inner">
           {loadingMessages && messages.length === 0 && workingAgents.length === 0 ? (
             <div className="ta-empty-room"><p>{t('common.loading')}</p></div>
           ) : messages.length === 0 && workingAgents.length === 0 ? (
@@ -1249,6 +1153,7 @@ export function ChatPane({
               })}
             </>
           )}
+          </div>
         </div>
 
         {showJumpLatest && (

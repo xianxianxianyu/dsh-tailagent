@@ -594,7 +594,7 @@ test('v0.3.1 resume applies coding preset + deny restriction, and falls back to 
     });
 
     assert.equal(fake.resumeCalls.length, 1);
-    assert.equal(fake.resumeCalls[0].resumeSessionId, `tailagent-${room.roomId}`);
+    assert.equal(fake.resumeCalls[0].resumeSessionId, `tailagent-${room.roomId}-e1`);
     assert.equal(fake.createCalls.length, 0);
     assert.deepEqual(fake.mountCalls, ['standard']);
     assert.deepEqual(fake.restrictedHistory, [{ deny: ['tailagent_room_send', 'ask_user_question'] }]);

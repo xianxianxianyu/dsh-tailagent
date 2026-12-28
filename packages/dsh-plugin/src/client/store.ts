@@ -5,6 +5,7 @@ import type {
   AgentWakeApprovalRecord,
   DiscoveredLanInvite,
   FleetSnapshot,
+  ForkRoomToLocalResult,
   GuestAgentPolicy,
   JoinLanRoomResponse,
   MaintenanceAuditRecord,
@@ -24,6 +25,7 @@ import type {
   RoomInviteRecord,
   RoomKnockRecord,
   RoomMessage,
+  RoomWakeEpochRecord,
   RoomWorkspaceBindingView,
   TailAgentEvent,
   TailAgentStateSnapshot,
@@ -58,6 +60,7 @@ export interface PendingKnockClientState {
 }
 
 export type TailAgentMainView = 'rooms' | 'fleet' | 'settings';
+export type TailAgentSettingsTab = 'devices' | 'models' | 'workspace';
 
 export interface TailAgentClientState {
   readonly snapshot: TailAgentStateSnapshot | null;
@@ -65,6 +68,7 @@ export interface TailAgentClientState {
   readonly error: string | null;
   readonly connectionStatus: ConnectionStatus;
   readonly activeView: TailAgentMainView;
+  readonly settingsTab: TailAgentSettingsTab;
   readonly rightDrawerExpanded: boolean;
   readonly selectedRoomId: string | null;
   readonly selectedTaskIdByRoom: Readonly<Record<string, string | null>>;
@@ -241,6 +245,7 @@ export class TailAgentClientStore {
     error: null,
     connectionStatus: 'connecting',
     activeView: 'rooms',
+    settingsTab: 'devices',
     rightDrawerExpanded: false,
     selectedRoomId: null,
     selectedTaskIdByRoom: {},
@@ -380,10 +385,24 @@ export class TailAgentClientStore {
   };
 
   setActiveView = (activeView: TailAgentMainView): void => {
-    this.patch({ activeView });
     if (activeView === 'fleet') {
+      this.patch({ activeView: 'settings', settingsTab: 'devices' });
       void this.loadFleet().catch(() => {});
-    } else if (activeView === 'settings') {
+      void this.loadPlaybooks().catch(() => {});
+      return;
+    }
+    this.patch({ activeView });
+    if (activeView === 'settings') {
+      void this.loadFleet().catch(() => {});
+      void this.loadPlaybooks().catch(() => {});
+    }
+  };
+
+  setSettingsTab = (settingsTab: TailAgentSettingsTab): void => {
+    this.patch({ settingsTab });
+    if (settingsTab === 'devices') {
+      void this.loadFleet().catch(() => {});
+    } else if (settingsTab === 'workspace') {
       void this.loadPlaybooks().catch(() => {});
     }
   };
@@ -559,6 +578,24 @@ export class TailAgentClientStore {
           });
         } else {
           void this.refresh();
+        }
+        return;
+
+      case 'room.closed':
+        void this.refresh();
+        return;
+
+      case 'room.context_updated':
+        if (snap) {
+          this.patch({
+            snapshot: {
+              ...snap,
+              roomWakeEpochs: {
+                ...(snap.roomWakeEpochs ?? {}),
+                [event.roomId]: event.context,
+              },
+            },
+          });
         }
         return;
 
@@ -1453,5 +1490,26 @@ export class TailAgentClientStore {
     await this.refresh();
     await this.loadFleet().catch(() => {});
     return res;
+  };
+
+  resetRoomContext = async (roomId: string): Promise<RoomWakeEpochRecord> => {
+    const updated = await rpcCall('tailagent.room.resetContext', { roomId }, this.abort.signal);
+    const snap = this.state.getSnapshot().snapshot;
+    if (snap) {
+      this.patch({
+        snapshot: {
+          ...snap,
+          roomWakeEpochs: {
+            ...(snap.roomWakeEpochs ?? {}),
+            [roomId]: updated,
+          },
+        },
+      });
+    }
+    return updated;
+  };
+
+  forkRoomToLocal = async (roomId: string): Promise<ForkRoomToLocalResult> => {
+    return rpcCall('tailagent.room.forkToLocal', { roomId }, this.abort.signal);
   };
 }

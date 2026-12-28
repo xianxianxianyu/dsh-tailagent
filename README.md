@@ -29,6 +29,10 @@
   - **Zero-Base64 CAS blob store & Ed25519 signed streaming pull**: Stores content-addressed blobs under `<dataDir>/blobs/<sha256>` (`blobs.ts`, atomic SHA-256 verification, 50 MiB default cap with early `413` abort, path-traversal protection, and orphan GC), transfers only metadata over WS/SQLite (`attachments_json` idempotent migration; allows attachment-only messages), and streams bytes on demand over `:7420` (`GET /tailagent-peer/blob/:sha256?roomId=...`) with Ed25519 ±60s auth, hard room membership, LAN guest `minVisibleSeq` isolation, `nosniff`, and `inline` only for safe raster images.
   - **Local `dsh` upload/download & `@agent` wake materialization**: Adds owner-authenticated `POST /api/tailagent.upload` (`requestBody: 'streaming'`) and `GET`/`HEAD` `/api/tailagent.blob` (`immutable` cache header), materializes attachments into `<dataDir>/room-files/<roomId>/<seq>-<safeName>` before waking `@agent` with `[Attached files saved locally]` paths, and attaches real multimodal `ImageBlock`s when the active model supports image input (`<= 10 MiB`).
   - **`front-taste` visual restraint polish**: Flattens nested card-in-card borders across Rooms, Fleet, GC, and Settings; removes colored left vertical stripes, redundant subtitles, and decorative status pills (reserving pills for anomalies/guests/blockers); aligns 3-column room headers (`56px`) and Slash Palette dividers (`40px`), clamps the Slash Canvas cleanly inside the chat column, softens SVG node fills, keeps a single solid primary CTA per view, and makes Fleet task & merge rows whole-row clickable.
+- **Room ↔ Local DSH Session `origin: 'side'` Isolation, Epoch Rotation & Muse/Dot Right-Only Floating Workspace (`v0.8.2`)**:
+  - **Native `origin: 'side'` sidebar isolation & `DshHandRunner` leak fix**: Both Mouth wake sessions (`tailagent-${roomId}-e${epoch}`) and in-process `DshHandRunner` sessions pass `origin: 'side'` on creation so internal room/hand sessions stay hidden from DSH Desktop/Web sidebar and search. `DshHandRunner` now always awaits `handle.dispose()` in `finally` to prevent multi-turn write-lock leaks.
+  - **Rotatable Epoch sessions, lock self-healing & one-way local fork**: Adds idempotent SQLite `room_wake_epochs` table, replaces blind `resume()` → `create()` fallback with strict error discrimination (`SessionPersistenceNotFoundError` creates target epoch; `SessionAlreadyOwnedError` self-heals to `e+1` with SQLite context backfill; other errors rethrow verbatim), disposes idle wake handles after 15 minutes (and immediately on `closeRoom`/`dismatchPeer`), auto-rotates epochs on 4h idle gap or 120k token watermark, aligns `meta.cwd` when a room binds a single local workspace, adds manual `/reset` (`tailagent.room.resetContext`) preserving room history, and exposes one-way non-`side` `tailagent.room.forkToLocal` with zero lingering TailAgent write lock.
+  - **Muse/Dot right-only floating workspace UI**: Removes the top sub-nav bar, refresh button, fleet status pill, and TailAgent left sidebar completely (eliminating double sidebars). Pairs a calm centered `800px` chat column (`# room-name` + whisper-quiet `···` Local Context popover) with a single right floating tag column: Row 1 (`+` invite & overlapping member avatars top-aligned with `⚙` Settings), Row 2 compact floating **Rooms** card (`join LAN` + `create room`), and Row 3+ stacked **Task Progress** cards. Folds **Devices & Fleet** and **Room Workspaces** binding cleanly into **Settings**, with a responsive `<= 900px` slide-over drawer.
 
 ## Architecture
 
@@ -36,7 +40,7 @@
 packages/core (@tailagent/core)       # Framework-agnostic pure TS core (bundled into dsh-tailagent)
   - identity.ts                       # Ed25519 keypair & PeerId derivation
   - blobs.ts                          # Streaming CAS blob store, SHA-256 verification, room-file materialization & GC
-  - storage.ts / workspace-store.ts   # Built-in node:sqlite (WAL) persistence (20 tables + migrations)
+  - storage.ts / workspace-store.ts   # Built-in node:sqlite (WAL) persistence (21 tables + migrations)
   - discovery/tailscale.ts            # tailscale status/whois + Linux LocalAPI
   - discovery/mdns.ts                 # Pure-JS mDNS (_tailagent._tcp.local)
   - pairing.ts                        # 6-digit HMAC-bound LAN pairing, Tailnet match, tombstone dismatch
@@ -72,12 +76,12 @@ packages/dsh-plugin (dsh-tailagent)   # Dual-face dsh Cordis bundle wrapper (pub
 
 ## Install
 
-No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.8.1.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
+No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.8.2.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
 
 ### `dsh web` profile (Ubuntu Linux & macOS)
 
 ```sh
-dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.1/dsh-tailagent-0.8.1.tgz
+dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.2/dsh-tailagent-0.8.2.tgz
 ```
 
 Or using the helper script:
@@ -100,7 +104,7 @@ The `dsh` CLI intentionally reserves the `desktop` profile for the Electron app 
 2. Go to **Plugins** in the left sidebar → **Add plugin**.
 3. Paste the release tarball URL (or a local `.tgz` path):
    ```text
-   https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.1/dsh-tailagent-0.8.1.tgz
+   https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.2/dsh-tailagent-0.8.2.tgz
    ```
 4. Enable **TailAgent** — it appears immediately in the left sidebar next to Plugins and Tasks.
 
@@ -111,7 +115,7 @@ git clone https://github.com/xianxianxianyu/tailagent.git
 cd tailagent
 pnpm install
 pnpm run pack:plugin
-dsh plugin --profile web add ./dist/dsh-tailagent-0.8.1.tgz
+dsh plugin --profile web add ./dist/dsh-tailagent-0.8.2.tgz
 ```
 
 ## Open the In-App Chatroom
@@ -124,10 +128,10 @@ dsh web
 
 There is **no separate browser tab or `/tailagent` URL required**. (Opening `/tailagent` directly cleanly redirects back to the main `dsh` App.)
 
-The 3-column Discord-style layout adapts automatically to narrower panes:
-- **Left Sidebar (collapsible)**: Self identity (click or use the edit icon to rename your display name & `@agentHandle` locally), live SSE & Tailnet status, Rooms (`# room-name`, unread badges, owner star, `+ Create Room`), bound Workspaces, and Peers & Pairing (Tailnet 1-click Match, LAN 6-digit code generator with live countdown, Join with Code, Pending Approvals, and Tombstone/Dismatch status).
-- **Center Chat Stream, Clean Composer & `/` Slash Canvas Palette**: Compact author-grouped messages (account-scoped Human identity across all of a user's Tailnet machines with subtle `via <device>` tags when multi-device), `HUMAN` / `AGENT` pills, `0 tokens` H2H indicator, `hop X/Y` badges, centered system notices, native `dsh` Markdown & Shiki code-block rendering, live `@` mention autocomplete, a clean clutter-free composer (no bottom `0 token` bar or uninvited popups), a Room header **Members** popover (grouped Humans/Agents with presence, `@mention`, and `Dismatch`), and the `/` Dual-Pane Slash Canvas Palette.
-- **Right In-flight Task Board (pure task drawer)**: Dedicated multi-card Task Board with `Needs you` pinned on top, stacked active `In flight` cards (live status summaries, `3px` progress bar, Plan steps, stale heartbeat badge), collapsed `Completed` section, and click-card drill-down (Plan, Spec, Edit, Diff, Stop, Blind Review, Merge).
+The calm right-only Muse/Dot workspace eliminates double sidebars and adapts smoothly to narrow panes (`<= 900px` slide-over drawer):
+- **Center Chat Column (`800px` measure)**: Pure `# room-name` header with a whisper-quiet `···` popover for **Local Context** (`e1`/`e2` epoch isolation status, token watermark, **Reset context**, **Fork to local session**, guest policy, and **Close Room**), author-grouped messages (account-scoped Human identity with subtle `via <device>` tags), inline CAS image thumbnails & download cards, collapsible CoT traces, `@` mention autocomplete, floating bottom composer (`[ + ]` attachments, paste, drag-drop), and the `/` Dual-Pane Slash Canvas Palette.
+- **Right Floating Tag Column**: Row 1 pairs the **`+` Invite & overlapping Member Avatars** capsule (clicking avatars opens the Members popover) top-aligned with the single quiet **`⚙` Settings** button. Row 2 holds the compact floating **Rooms** card (`# room-name`, unread badges, join LAN, `+` create room). Row 3+ stacks **Task Progress** cards (`Needs you` pinned first, `In flight` with live progress bar & Plan steps, collapsed `Completed`, and `+ New Task`).
+- **Unified Settings (`⚙`)**: Folds **Devices & Peers** (Fleet telemetry, peer pairing, GC audits, stacked merge queue), **Workspaces & Security** (**Room Workspaces** binding & `+ Add Workspace`, default root, local `moyu` playbooks), and **Node & Models** (identity, permissions, Mouth/Brain/Hand defaults) cleanly under one view with `< Back to workspace`.
 
 ## Configuration
 
@@ -194,7 +198,7 @@ When `ctx.tools` is available, TailAgent registers 8 tools:
 
 ## Two-Node Verification (`mac-mini` ↔ `moyu`)
 
-1. Install `dsh-tailagent-0.8.1.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
+1. Install `dsh-tailagent-0.8.2.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
 2. Ensure TCP port `7420` (or your configured `TAILAGENT_PORT`) is reachable over Tailnet or LAN (`sudo ufw allow in on tailscale0 to any port 7420 proto tcp` if `ufw` is active on Ubuntu).
 3. Start `dsh` on both machines with distinct handles, e.g.:
    - Mac mini: `TAILAGENT_AGENT_HANDLE=mac-mini dsh web` (or launch Desktop)

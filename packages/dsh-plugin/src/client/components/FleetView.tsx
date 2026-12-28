@@ -23,6 +23,7 @@ import { formatTemplate } from '../utils.ts';
 import { GcAuditCard } from './GcAuditCard.tsx';
 
 interface FleetViewProps {
+  readonly embedded?: boolean;
   readonly snapshot: TailAgentStateSnapshot | null;
   readonly fleet: FleetSnapshot | null;
   readonly t: (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
@@ -135,6 +136,7 @@ function mergeTone(readiness: MergeStackEntry['readiness']): 'success' | 'info' 
 }
 
 export function FleetView({
+  embedded = false,
   snapshot,
   fleet,
   t,
@@ -233,9 +235,9 @@ export function FleetView({
     }
   };
 
-  return (
-    <main className="ta-subpage" data-testid="ta-fleet-view">
-      <div className="ta-subpage-inner ta-fleet-inner">
+  const innerContent = (
+    <>
+      {!embedded && (
         <div className="ta-subpage-header">
           <div>
             <h1 className="ta-subpage-title">{t('fleet.title')}</h1>
@@ -256,6 +258,28 @@ export function FleetView({
             </Button>
           </div>
         </div>
+      )}
+
+      {embedded && (
+        <div className="ta-embedded-fleet-bar">
+          <span className="ta-embedded-fleet-title">{t('fleet.title')}</span>
+          <div className="ta-chip-row">
+            <Button
+              variant="outline"
+              size="sm"
+              data-testid="ta-fleet-audit-all-btn"
+              icon={<IconTrashOutlineRegular size={13} />}
+              disabled={auditingAll || (snapshot?.projects?.length ?? 0) === 0}
+              onClick={() => void handleAuditAll()}
+            >
+              {t('fleet.auditAllBtn')}
+            </Button>
+            <Button variant="outline" size="sm" icon={<IconRefreshOutlineRegular size={13} />} onClick={onRefresh}>
+              {t('common.refresh')}
+            </Button>
+          </div>
+        </div>
+      )}
 
         <section className="ta-card">
           <div className="ta-card-title">{t('fleet.registerRepoTitle')}</div>
@@ -740,6 +764,21 @@ export function FleetView({
             </div>
           )}
         </section>
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <div className="ta-embedded-fleet" data-testid="ta-fleet-view">
+        {innerContent}
+      </div>
+    );
+  }
+
+  return (
+    <main className="ta-subpage" data-testid="ta-fleet-view">
+      <div className="ta-subpage-inner ta-fleet-inner">
+        {innerContent}
       </div>
     </main>
   );

@@ -61,16 +61,17 @@ test('v0.4.0 SQLite idempotent migration: fresh DB & legacy v0.3.2 DB upgrade 13
       'task_revisions',
       'hand_sessions',
       'maintenance_audits',
+      'room_wake_epochs',
     ];
     for (const tbl of requiredNew) {
       assert.ok(freshTables.includes(tbl), `Fresh DB missing table ${tbl}`);
     }
-    assert.equal(freshTables.length, 20, `Expected 20 tables, got ${freshTables.length}: ${freshTables.join(', ')}`);
+    assert.equal(freshTables.length, 21, `Expected 21 tables, got ${freshTables.length}: ${freshTables.join(', ')}`);
     fresh.close();
 
     // 2. Re-opening is idempotent
     const reopened = new TailAgentStorage(freshPath);
-    assert.equal(reopened.listTableNames().length, 20);
+    assert.equal(reopened.listTableNames().length, 21);
     reopened.close();
 
     // 3. Synthetic legacy v0.3.2 DB (13 tables, no node_settings_json column)
@@ -148,7 +149,7 @@ test('v0.4.0 SQLite idempotent migration: fresh DB & legacy v0.3.2 DB upgrade 13
     raw.close();
 
     const upgraded = new TailAgentStorage(legacyPath);
-    assert.equal(upgraded.listTableNames().length, 20);
+    assert.equal(upgraded.listTableNames().length, 21);
     assert.equal(upgraded.getLocalProfile()?.displayName, 'Legacy Mac');
     assert.equal(upgraded.getRoom('rm_legacy001')?.name, 'Legacy Room');
     assert.equal(upgraded.getRoomMessages('rm_legacy001')[0]?.content, 'preserved hello');
@@ -504,7 +505,11 @@ test('v0.4.0 Mouth tools & session-level fast-model selection (no global agentDe
       },
       agents: {
         turnBoundaryOf: () => ({ lastTurn: 0 }),
-        async resume() { throw new Error('not found'); },
+        async resume() {
+          const err = new Error('SESSION_NOT_FOUND');
+          err.name = 'SessionPersistenceNotFoundError';
+          throw err;
+        },
         async create(opts) {
           createOptsSeen.push(opts);
           const session = { id: opts.sessionId, __lastTurn: 0 };

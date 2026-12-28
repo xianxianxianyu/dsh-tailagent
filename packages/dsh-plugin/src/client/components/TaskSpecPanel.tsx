@@ -47,6 +47,9 @@ import { TailAgentClientError } from '../transport.ts';
 import { computeSimpleLineDiff, formatDurationMMSS, formatTemplate } from '../utils.ts';
 
 interface TaskSpecPanelProps {
+  readonly floatingMode?: boolean;
+  readonly creatingExternal?: boolean;
+  readonly onCreatingChange?: (creating: boolean) => void;
   readonly room: Room;
   readonly tasks: readonly TaskRecord[];
   readonly selectedTaskId: string | null;
@@ -300,6 +303,9 @@ function CompletedStatusGlyph({ status }: { readonly status: TaskStatus }) {
 }
 
 export function TaskSpecPanel({
+  floatingMode = false,
+  creatingExternal,
+  onCreatingChange,
   room,
   tasks,
   selectedTaskId,
@@ -337,7 +343,12 @@ export function TaskSpecPanel({
 
   const uiLocale: 'en' | 'zh' = t('task.updatedJustNow') === '刚刚更新' ? 'zh' : 'en';
 
-  const [creating, setCreating] = useState(false);
+  const [creatingLocal, setCreatingLocal] = useState(false);
+  const creating = creatingExternal !== undefined ? creatingExternal : creatingLocal;
+  const setCreating = (next: boolean) => {
+    setCreatingLocal(next);
+    onCreatingChange?.(next);
+  };
   const [newTitle, setNewTitle] = useState('');
   const [newPlaybook, setNewPlaybook] = useState('investigation');
   const [newWorkspaceId, setNewWorkspaceId] = useState<string>(roomWorkspaces[0]?.workspaceId ?? '');
@@ -916,8 +927,8 @@ export function TaskSpecPanel({
           </div>
         </div>
       ) : !selectedTask ? (
-        <div className="ta-inflight-board" data-testid="ta-inflight-board">
-          {!isGuest && room.closedAt === null && (
+        <div className={`ta-inflight-board${floatingMode ? ' ta-floating-board' : ''}`} data-testid="ta-inflight-board">
+          {!floatingMode && !isGuest && room.closedAt === null && (
             <div className="ta-board-top">
               <button
                 type="button"
@@ -932,7 +943,24 @@ export function TaskSpecPanel({
           )}
 
           {tasks.length === 0 ? (
-            <div className="ta-empty-hint">{t('room.noTasksYet')}</div>
+            floatingMode ? (
+              <div className="ta-float-empty-tag" data-testid="ta-empty-tasks-tag">
+                <span>{t('room.emptyTasksTag')}</span>
+                {!isGuest && room.closedAt === null && (
+                  <button
+                    type="button"
+                    className="ta-float-empty-new-btn"
+                    data-testid="ta-new-task-btn"
+                    onClick={() => setCreating(true)}
+                  >
+                    <IconPlusOutlineRegular size={11} />
+                    <span>{t('room.newTaskShort')}</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="ta-empty-hint">{t('room.noTasksYet')}</div>
+            )
           ) : (
             <>
               {board.needsYou.length > 0 && (
@@ -961,7 +989,7 @@ export function TaskSpecPanel({
               )}
 
               {board.completed.length > 0 && (
-                <section className="ta-completed-section" data-testid="ta-bucket-completed">
+                <section className={`ta-completed-section${floatingMode ? ' ta-floating-completed' : ''}`} data-testid="ta-bucket-completed">
                   <button
                     type="button"
                     className="ta-completed-toggle"
@@ -1002,6 +1030,18 @@ export function TaskSpecPanel({
                     </div>
                   )}
                 </section>
+              )}
+
+              {floatingMode && !isGuest && room.closedAt === null && (
+                <button
+                  type="button"
+                  className="ta-float-new-task-pill"
+                  data-testid="ta-new-task-btn"
+                  onClick={() => setCreating(true)}
+                >
+                  <IconPlusOutlineRegular size={12} />
+                  <span>{t('task.newBtn')}</span>
+                </button>
               )}
             </>
           )}

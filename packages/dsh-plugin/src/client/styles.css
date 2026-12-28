@@ -5553,3 +5553,1124 @@
     border-bottom: 1px solid var(--dsw-alias-border-l2);
   }
 }
+
+/* v0.8.2 Preview: Local Context Popover (Epoch isolation, watermark, reset & fork) */
+.ta-context-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 312px;
+  max-width: calc(100vw - 24px);
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  z-index: 60;
+  overflow: hidden;
+}
+
+.ta-context-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+
+.ta-context-popover-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+}
+
+.ta-context-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ta-context-epoch-tag {
+  font-family: var(--ds-font-family-code);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.ta-context-popover-body {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ta-context-isolation-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.ta-context-isolation-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--dsw-alias-state-success-primary, #22c55e);
+}
+
+.ta-context-meter-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base, transparent);
+}
+
+.ta-context-meter-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.ta-context-meter-value {
+  font-family: var(--ds-font-family-code);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+
+.ta-context-meter-track {
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--dsw-alias-border-l2);
+  overflow: hidden;
+}
+
+.ta-context-meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--dsw-alias-state-business-primary);
+  transition: width 180ms ease;
+}
+
+.ta-context-meter-fill.ta-warn {
+  background: var(--dsw-alias-state-warning-primary, #f59e0b);
+}
+
+.ta-context-meter-fill.ta-danger {
+  background: var(--dsw-alias-state-error-primary, #ef4444);
+}
+
+.ta-context-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary));
+}
+
+.ta-context-reason-tag {
+  font-size: 10px;
+  color: var(--dsw-alias-label-secondary);
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 4px;
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+
+.ta-context-session-id {
+  font-family: var(--ds-font-family-code);
+  font-size: 10px;
+  color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ta-context-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ta-context-actions > button {
+  width: 100%;
+  justify-content: center;
+}
+
+.ta-context-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary));
+}
+
+@media (max-width: 768px) {
+  .ta-context-popover {
+    position: fixed;
+    top: 64px;
+    right: 12px;
+    left: auto;
+    width: min(312px, calc(100vw - 24px));
+  }
+}
+
+/* ==========================================================================
+ * v0.8.2 Muse / Dot Spatial Calm Standalone Workspace
+ * - Serene unified canvas (warm paper Light / deep obsidian Dark)
+ * - Floating left room rail, calm centered chat (780px measure),
+ *   pure room-name header + whisper-quiet `···` popover,
+ *   single top-right floating Settings icon,
+ *   right floating Row 1 (+ invite & member avatars) + stacked task tags
+ * ========================================================================== */
+
+.ta-app-root {
+  --ta-canvas-bg: color-mix(in srgb, #f5f3ee 86%, var(--dsw-alias-bg-base));
+  --ta-float-bg: #ffffff;
+  --ta-float-bg-subtle: color-mix(in srgb, #f0ede6 72%, #ffffff);
+  --ta-float-border: rgba(24, 22, 18, 0.085);
+  --ta-float-border-strong: rgba(24, 22, 18, 0.14);
+  --ta-float-shadow: 0 2px 12px rgba(20, 19, 16, 0.045), 0 1px 2px rgba(20, 19, 16, 0.03);
+  --ta-float-shadow-lg: 0 10px 30px rgba(20, 19, 16, 0.08), 0 1px 3px rgba(20, 19, 16, 0.04);
+  --ta-active-warm: color-mix(in srgb, #e9e4d9 68%, transparent);
+  --ta-accent-amber: #b46916;
+  --ta-accent-amber-border: rgba(196, 128, 38, 0.36);
+
+  position: relative;
+  background: var(--ta-canvas-bg);
+}
+
+@media (prefers-color-scheme: dark) {
+  html:not(.light):not([data-ds-theme="light"]):not([data-theme="light"]) .ta-app-root {
+    --ta-canvas-bg: var(--dsw-alias-bg-base, #151517);
+    --ta-float-bg: color-mix(in srgb, var(--dsw-alias-bg-layer-1, #202023) 96%, #1c1c1f);
+    --ta-float-bg-subtle: color-mix(in srgb, var(--dsw-alias-bg-layer-2, #28282b) 76%, transparent);
+    --ta-float-border: rgba(255, 255, 255, 0.08);
+    --ta-float-border-strong: rgba(255, 255, 255, 0.14);
+    --ta-float-shadow: 0 6px 22px rgba(0, 0, 0, 0.28), 0 1px 3px rgba(0, 0, 0, 0.22);
+    --ta-float-shadow-lg: 0 14px 36px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.28);
+    --ta-active-warm: rgba(255, 255, 255, 0.085);
+    --ta-accent-amber: #e2a452;
+    --ta-accent-amber-border: rgba(226, 164, 82, 0.36);
+  }
+}
+
+body[data-ds-dark-theme="true"] .ta-app-root,
+body[data-theme="dark"] .ta-app-root,
+html.dark .ta-app-root,
+html[data-ds-theme="dark"] .ta-app-root,
+html[data-theme="dark"] .ta-app-root {
+  --ta-canvas-bg: var(--dsw-alias-bg-base, #151517);
+  --ta-float-bg: color-mix(in srgb, var(--dsw-alias-bg-layer-1, #202023) 96%, #1c1c1f);
+  --ta-float-bg-subtle: color-mix(in srgb, var(--dsw-alias-bg-layer-2, #28282b) 76%, transparent);
+  --ta-float-border: rgba(255, 255, 255, 0.08);
+  --ta-float-border-strong: rgba(255, 255, 255, 0.14);
+  --ta-float-shadow: 0 6px 22px rgba(0, 0, 0, 0.28), 0 1px 3px rgba(0, 0, 0, 0.22);
+  --ta-float-shadow-lg: 0 14px 36px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.28);
+  --ta-active-warm: rgba(255, 255, 255, 0.085);
+  --ta-accent-amber: #e2a452;
+  --ta-accent-amber-border: rgba(226, 164, 82, 0.36);
+}
+
+/* Narrow-pane floating top-right trigger (desktop uses Row 1 Settings button inside right floating rail) */
+.ta-narrow-floating-top-right {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  z-index: 45;
+  display: none;
+  align-items: center;
+  gap: 8px;
+}
+
+.ta-floating-icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--ta-float-border);
+  border-radius: 12px;
+  background: var(--ta-float-bg);
+  color: var(--dsw-alias-label-secondary);
+  box-shadow: var(--ta-float-shadow);
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.ta-floating-icon-btn:hover {
+  color: var(--dsw-alias-label-primary);
+  border-color: var(--ta-float-border-strong);
+  background: var(--ta-float-bg);
+}
+
+.ta-floating-icon-btn.ta-active {
+  color: var(--dsw-alias-label-primary);
+  border-color: var(--ta-float-border-strong);
+  background: var(--ta-active-warm);
+}
+
+.ta-floating-icon-btn:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 2px;
+}
+
+.ta-floating-alert-dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ta-accent-amber);
+}
+
+.ta-narrow-tags-toggle {
+  display: inline-flex;
+}
+
+/* Unified 2-zone spatial canvas: calm centered chat + right floating tag column (zero left rail) */
+.ta-app-root > .ta-shell {
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
+  grid-template-columns: minmax(0, 1fr) 308px;
+  background: var(--ta-canvas-bg);
+}
+
+.ta-app-root > .ta-shell.ta-right-detail {
+  grid-template-columns: minmax(0, 1fr) 408px;
+}
+
+.ta-app-root > .ta-shell.ta-drawer-expanded {
+  grid-template-columns: minmax(0, 1fr) 496px;
+}
+
+/* Center Calm Chat Column (unified canvas, no vertical wall borders, 800px measure) */
+.ta-app-root .ta-center {
+  background: transparent;
+  border: 0;
+  padding: 0 16px;
+}
+
+.ta-app-root .ta-room-header {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 14px 16px 8px;
+  border-bottom: 0;
+  background: transparent;
+  flex: none;
+  box-sizing: content-box;
+}
+
+.ta-room-header-inner {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  max-width: 800px;
+  min-width: 0;
+}
+
+.ta-app-root .ta-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ta-app-root .ta-header-title {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--dsw-alias-label-primary);
+  gap: 6px;
+}
+
+.ta-app-root .ta-header-title .ta-hash {
+  font-weight: 400;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.ta-room-more-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  opacity: 0.55;
+  cursor: pointer;
+  flex: none;
+  transition: opacity 140ms ease, background 120ms ease, color 120ms ease;
+}
+
+.ta-room-more-btn:hover,
+.ta-room-more-btn.ta-active,
+.ta-room-more-btn:focus-visible {
+  opacity: 1;
+  background: var(--ta-active-warm);
+  color: var(--dsw-alias-label-primary);
+}
+
+/* Anchor LocalContextPopover left-aligned under the pure Room Name + `···` button */
+.ta-app-root .ta-header-left .ta-context-popover {
+  left: 0;
+  right: auto;
+  top: calc(100% + 8px);
+  border: 1px solid var(--ta-float-border-strong);
+  border-radius: 14px;
+  background: var(--ta-float-bg);
+  box-shadow: var(--ta-float-shadow-lg);
+}
+
+.ta-context-room-ops {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ta-float-border);
+}
+
+.ta-context-op-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.ta-context-op-row:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.ta-context-op-row.ta-danger {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.ta-context-op-row.ta-danger:hover {
+  background: var(--dsw-alias-interactive-bg-hover-danger);
+}
+
+.ta-context-op-value {
+  font-family: var(--ds-font-family-code);
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/* Action banners aligned cleanly with the centered 800px reading column */
+.ta-app-root .ta-breaker-banner,
+.ta-app-root .ta-invite-banner,
+.ta-app-root .ta-action-banner {
+  width: min(800px, calc(100% - 24px));
+  margin: 0 auto 8px;
+  border: 1px solid var(--ta-float-border);
+  border-radius: 12px;
+  box-shadow: var(--ta-float-shadow);
+}
+
+/* Generous Muse/Dot reading stream */
+.ta-app-root .ta-feed {
+  padding: 8px 0 20px;
+}
+
+.ta-feed-inner {
+  width: 100%;
+  max-width: 800px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.ta-app-root .ta-msg-row {
+  padding: 3px 16px;
+  border-radius: 10px;
+}
+
+.ta-app-root .ta-msg-row.ta-group-start {
+  margin-top: 18px;
+  padding-top: 4px;
+}
+
+.ta-app-root .ta-msg-row:hover {
+  background: color-mix(in srgb, var(--ta-active-warm) 42%, transparent);
+}
+
+/* Floating concentric composer capsule (16px outer - 8px padding = 8px inner) */
+.ta-app-root .ta-composer-wrap {
+  width: 100%;
+  max-width: 800px;
+  margin: 0 auto;
+  padding: 6px 12px 16px;
+  box-sizing: border-box;
+  border-top: 0;
+  background: transparent;
+}
+
+.ta-app-root .ta-composer-card {
+  padding: 8px 10px;
+  border: 1px solid var(--ta-float-border);
+  border-radius: 16px;
+  background: var(--ta-float-bg);
+  box-shadow: var(--ta-float-shadow);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.ta-app-root .ta-composer-card:focus-within {
+  border-color: var(--ta-float-border-strong);
+  box-shadow: var(--ta-float-shadow-lg);
+}
+
+.ta-app-root .ta-composer-card .ta-attach-btn {
+  border-radius: 8px;
+}
+
+/* Right Floating Tag Column (aligned cleanly at top with Room Name, no outer vertical wall border!) */
+.ta-right-float {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+  padding: 14px 14px 14px 0;
+  background: transparent;
+  border: 0;
+  box-sizing: border-box;
+}
+
+.ta-float-row1 {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+}
+
+.ta-float-row1-spacer {
+  flex: 1 1 auto;
+}
+
+.ta-float-row1-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.ta-row1-settings-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: 14px;
+}
+
+.ta-float-row1 .ta-members-popover {
+  top: calc(100% + 8px);
+  right: 0;
+  left: auto;
+  width: 294px;
+  max-width: calc(100vw - 28px);
+  border: 1px solid var(--ta-float-border-strong);
+  border-radius: 14px;
+  background: var(--ta-float-bg);
+  box-shadow: var(--ta-float-shadow-lg);
+}
+
+.ta-float-members-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  max-width: 100%;
+  padding: 6px 8px;
+  box-sizing: border-box;
+  border: 1px solid var(--ta-float-border);
+  border-radius: 14px;
+  background: var(--ta-float-bg);
+  box-shadow: var(--ta-float-shadow);
+}
+
+/* Row 2: Compact Floating Rooms Card (concentric: 14px outer - 8px padding = 6px inner rows) */
+.ta-float-rooms-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border: 1px solid var(--ta-float-border);
+  border-radius: 14px;
+  background: var(--ta-float-bg);
+  box-shadow: var(--ta-float-shadow);
+  flex: none;
+}
+
+.ta-float-rooms-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 2px 2px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.ta-float-rooms-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ta-float-rooms-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 180px;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.ta-float-rooms-list::-webkit-scrollbar {
+  display: none;
+}
+
+.ta-app-root .ta-float-rooms-card .ta-room-row {
+  padding: 6px 8px;
+  border-radius: 6px;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.ta-app-root .ta-float-rooms-card .ta-room-row.ta-active {
+  background: var(--ta-active-warm);
+  color: var(--dsw-alias-label-primary);
+  font-weight: 550;
+}
+
+.ta-float-invite-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--ta-float-border-strong);
+  border-radius: 999px;
+  background: var(--ta-float-bg-subtle);
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+  flex: none;
+  transition: background 120ms ease, border-color 120ms ease, transform 120ms ease;
+}
+
+.ta-float-invite-btn:hover {
+  background: var(--ta-active-warm);
+  border-color: var(--dsw-alias-label-tertiary);
+}
+
+.ta-float-avatar-stack-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.ta-float-avatar-stack-btn:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 2px;
+}
+
+.ta-float-avatar-stack {
+  display: inline-flex;
+  align-items: center;
+}
+
+.ta-float-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  border: 2px solid var(--ta-float-bg);
+  margin-left: -7px;
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  user-select: none;
+  flex: none;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.ta-float-avatar:first-child {
+  margin-left: 0;
+}
+
+.ta-float-avatar.ta-agent {
+  border-radius: 999px;
+}
+
+.ta-float-avatar-more {
+  background: var(--ta-float-bg-subtle);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  border-radius: 999px;
+}
+
+.ta-right-narrow-close {
+  display: none;
+}
+
+/* Floating Task Progress Tag Stack */
+.ta-float-tasks-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px 2px 12px;
+  scrollbar-width: none;
+}
+
+.ta-float-tasks-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.ta-float-tasks-scroll.ta-float-detail-card {
+  position: relative;
+  padding: 12px 14px 16px;
+  border: 1px solid var(--ta-float-border);
+  border-radius: 16px;
+  background: var(--ta-float-bg);
+  box-shadow: var(--ta-float-shadow-lg);
+}
+
+.ta-float-detail-controls {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ta-floating-board {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ta-app-root .ta-floating-board .ta-inflight-stack {
+  gap: 10px;
+}
+
+.ta-app-root .ta-floating-board .ta-inflight-card {
+  padding: 12px 14px;
+  border: 1px solid var(--ta-float-border);
+  border-radius: 14px;
+  background: var(--ta-float-bg);
+  box-shadow: var(--ta-float-shadow);
+  transition: border-color 140ms ease, box-shadow 140ms ease, transform 120ms ease;
+}
+
+.ta-app-root .ta-floating-board .ta-inflight-card:hover {
+  border-color: var(--ta-float-border-strong);
+  box-shadow: var(--ta-float-shadow-lg);
+}
+
+.ta-app-root .ta-floating-board .ta-inflight-card-needs-you {
+  border-color: var(--ta-accent-amber-border);
+}
+
+.ta-floating-completed {
+  padding: 8px 12px;
+  border: 1px solid var(--ta-float-border);
+  border-radius: 12px;
+  background: var(--ta-float-bg);
+  box-shadow: var(--ta-float-shadow);
+}
+
+.ta-float-new-task-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  align-self: flex-start;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px dashed var(--ta-float-border-strong);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ta-float-bg) 72%, transparent);
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.ta-float-new-task-pill:hover {
+  background: var(--ta-float-bg);
+  color: var(--dsw-alias-label-primary);
+  border-style: solid;
+}
+
+.ta-float-empty-tag {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--ta-float-border);
+  border-radius: 12px;
+  background: var(--ta-float-bg);
+  box-shadow: var(--ta-float-shadow);
+  font-size: 12px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.ta-float-empty-new-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--ta-float-border-strong);
+  border-radius: 999px;
+  background: var(--ta-float-bg-subtle);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ta-float-empty-new-btn:hover {
+  background: var(--ta-active-warm);
+}
+
+/* Unified Settings view with Devices folded inside */
+.ta-settings-surface {
+  flex: 1 1 auto;
+  background: var(--ta-canvas-bg);
+  overflow-y: auto;
+  padding: 20px 24px 48px;
+}
+
+.ta-settings-inner {
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.ta-settings-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.ta-settings-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 12px 0 8px;
+  border: 1px solid var(--ta-float-border);
+  border-radius: 10px;
+  background: var(--ta-float-bg);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: var(--ta-float-shadow);
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.ta-settings-back-btn:hover {
+  border-color: var(--ta-float-border-strong);
+  background: var(--ta-float-bg);
+}
+
+.ta-settings-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.ta-settings-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px;
+  border: 1px solid var(--ta-float-border);
+  border-radius: 12px;
+  background: var(--ta-float-bg-subtle);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.ta-settings-segmented::-webkit-scrollbar {
+  display: none;
+}
+
+.ta-settings-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.ta-settings-seg-btn:hover {
+  color: var(--dsw-alias-label-primary);
+}
+
+.ta-settings-seg-btn.ta-active {
+  background: var(--ta-float-bg);
+  color: var(--dsw-alias-label-primary);
+  box-shadow: var(--ta-float-shadow);
+}
+
+.ta-settings-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ta-accent-amber);
+}
+
+.ta-settings-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ta-settings-surface .ta-card {
+  border: 1px solid var(--ta-float-border);
+  border-radius: 14px;
+  background: var(--ta-float-bg);
+  box-shadow: var(--ta-float-shadow);
+}
+
+.ta-embedded-fleet {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ta-embedded-fleet-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 2px 0;
+}
+
+.ta-embedded-fleet-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* Room Workspaces binding section inside Settings */
+.ta-settings-ws-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ta-settings-room-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--ta-float-border);
+  border-radius: 999px;
+  background: var(--ta-float-bg-subtle);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.ta-settings-room-select {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--ta-float-border-strong);
+  border-radius: 8px;
+  background: var(--ta-float-bg);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.ta-settings-ws-list {
+  display: flex;
+  flex-direction: column;
+  margin-top: 8px;
+}
+
+.ta-settings-ws-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 4px;
+  border-top: 1px solid var(--ta-float-border);
+  color: var(--dsw-alias-label-secondary);
+}
+
+.ta-settings-ws-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ta-settings-ws-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ta-settings-ws-name {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--dsw-alias-label-primary);
+}
+
+.ta-settings-ws-path {
+  font-family: var(--ds-font-family-code);
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Responsive container breakpoint (<= 900px narrow pane safe, zero horizontal overflow) */
+@container tailagent (max-width: 900px) {
+  .ta-app-root > .ta-shell,
+  .ta-app-root > .ta-shell.ta-right-detail,
+  .ta-app-root > .ta-shell.ta-drawer-expanded {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ta-narrow-floating-top-right {
+    display: inline-flex;
+  }
+
+  .ta-row1-settings-btn {
+    display: none;
+  }
+
+  .ta-right-float {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 308px;
+    max-width: calc(100cqi - 24px);
+    padding: 14px 12px 12px;
+    z-index: 46;
+    display: none;
+  }
+
+  .ta-right-float.ta-open {
+    display: flex;
+  }
+
+  .ta-right-narrow-close {
+    display: inline-flex;
+  }
+
+  .ta-backdrop.ta-right-open {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 40;
+    background: var(--dsw-alias-bg-mask-2);
+  }
+
+  .ta-app-root .ta-center {
+    padding: 0 4px;
+  }
+
+  .ta-app-root .ta-room-header {
+    padding: 14px 12px 8px;
+    padding-inline-end: 96px;
+  }
+
+  .ta-app-root .ta-header-left .ta-context-popover {
+    position: fixed;
+    top: 60px;
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-width: none;
+  }
+}

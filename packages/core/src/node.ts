@@ -651,6 +651,7 @@ export class TailAgentNode {
       resolvePeerDisplayName: (peerId) => this.resolvePeerDisplayName(peerId),
       callbacks: {
         onRoomUpdated: (room) => this.emit({ type: 'room.updated', room }),
+        onRoomClosed: (roomId, reason) => this.emit({ type: 'room.closed', roomId, reason }),
         onRoomMessage: (message) => this.emit({ type: 'room.message', message }),
         onCircuitBreaker: (roomId, chainId, hop, maxHops) =>
           this.emit({ type: 'room.circuit_breaker', roomId, chainId, hop, maxHops }),
@@ -1369,6 +1370,7 @@ export class TailAgentNode {
       roomGuests: this.listRoomGrants(),
       agentStatuses: this.rooms.listAgentStatuses(),
       rooms: this.rooms.listRooms(),
+      roomWakeEpochs: this.storage.listRoomWakeEpochs(),
       nodeSettings: this.getNodeSettings(),
       projects: this.listProjects(),
       workspaces: this.listWorkspaces(),
@@ -2120,20 +2122,56 @@ export class TailAgentNode {
     return result.peer;
   }
 
+  private collectRoomsInvolvingPeer(peerId: PeerId): RoomId[] {
+    const affected: RoomId[] = [];
+    for (const room of this.storage.listRooms()) {
+      if (room.ownerPeerId === peerId || getRoomPeerIds(room).has(peerId)) {
+        affected.push(room.roomId);
+      }
+    }
+    return affected;
+  }
+
   dismatchPeer(peerId: PeerId, reason = 'user-dismatch'): void {
+    const preAffected = this.collectRoomsInvolvingPeer(peerId);
     this.pairing.dismatchPeer(peerId, reason);
     this.fleetTelemetry.clearPeer(peerId);
     this.transport.severPeer(peerId, reason);
-    this.rooms.removePeerFromHostedRooms(peerId, reason);
-    this.emit({ type: 'peer.dismatched', peerId, remote: false });
+    const removedRooms = this.rooms.removePeerFromHostedRooms(peerId, reason);
+    const affectedRoomIds = [...new Set([...preAffected, ...removedRooms])];
+    this.emit({ type: 'peer.dismatched', peerId, remote: false, affectedRoomIds });
   }
 
   private handleRemoteDismatched(peerId: PeerId, reason: string): void {
+    const preAffected = this.collectRoomsInvolvingPeer(peerId);
     this.pairing.dismatchPeer(peerId, `remote:${reason}`);
     this.fleetTelemetry.clearPeer(peerId);
     this.transport.severPeer(peerId, reason);
-    this.rooms.removePeerFromHostedRooms(peerId, `remote:${reason}`);
-    this.emit({ type: 'peer.dismatched', peerId, remote: true });
+    const removedRooms = this.rooms.removePeerFromHostedRooms(peerId, `remote:${reason}`);
+    const affectedRoomIds = [...new Set([...preAffected, ...removedRooms])];
+    this.emit({ type: 'peer.dismatched', peerId, remote: true, affectedRoomIds });
+  }
+
+  getRoomWakeEpoch(roomId: RoomId): import('./types.ts').RoomWakeEpochRecord {
+    return this.storage.getRoomWakeEpoch(roomId, this.now());
+  }
+
+  advanceRoomWakeEpoch(
+    roomId: RoomId,
+    input: { readonly reason: string; readonly summary?: string | null; readonly cursorSeq?: number },
+  ): import('./types.ts').RoomWakeEpochRecord {
+    const updated = this.storage.advanceRoomWakeEpoch(roomId, { ...input, nowMs: this.now() });
+    this.emit({ type: 'room.context_updated', roomId, context: updated });
+    return updated;
+  }
+
+  updateRoomWakeEpochMetrics(
+    roomId: RoomId,
+    input: { readonly lastWakeAt?: number | null; readonly surfaceTokens?: number; readonly lastCursorSeq?: number },
+  ): import('./types.ts').RoomWakeEpochRecord {
+    const updated = this.storage.updateRoomWakeEpochMetrics(roomId, { ...input, nowMs: this.now() });
+    this.emit({ type: 'room.context_updated', roomId, context: updated });
+    return updated;
   }
 
   createRoom(input: { readonly name: string; readonly peerIds: readonly PeerId[]; readonly maxHops?: number }): Room {
