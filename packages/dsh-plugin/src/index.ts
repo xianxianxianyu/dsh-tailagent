@@ -11,6 +11,12 @@ import {
 } from '@tailagent/core';
 import { mountTailAgentApiRoutes, type RoomContextController } from './api-routes.ts';
 import { createCordisDshHandExecutor } from './dsh-hand-adapter.ts';
+import {
+  DEFAULT_DSH_SIDEBAR_WORKSPACE_TITLE,
+  DshSidebarWorkspaceSync,
+  type DshWorkspaceLike,
+  type DshWorkspaceRegistryLike,
+} from './dsh-sidebar-sync.ts';
 import { classifySessionResumeError } from './session-errors.ts';
 import {
   isTailAgentWakeSessionId,
@@ -26,7 +32,9 @@ import {
   DEFAULT_WAKE_IDLE_TIMEOUT_MS,
   DEFAULT_WAKE_TIMEOUT_MS,
   DshAgentWakeBridge,
+  evaluateExtraDirsFileAutoApproval,
   formatWakePrompt,
+  resolveMouthWorkspaceLayout,
   type ForkRoomToLocalResult,
 } from './wake.ts';
 import { mountTailAgentWebUi } from './web-ui.ts';
@@ -34,17 +42,24 @@ import { mountTailAgentWebUi } from './web-ui.ts';
 export {
   classifySessionResumeError,
   createCordisDshHandExecutor,
+  DEFAULT_DSH_SIDEBAR_WORKSPACE_TITLE,
   DEFAULT_WAKE_EPOCH_IDLE_ROTATE_MS,
   DEFAULT_WAKE_EPOCH_TOKEN_BUDGET,
   DEFAULT_WAKE_HANDLE_IDLE_DISPOSE_MS,
   DEFAULT_WAKE_IDLE_TIMEOUT_MS,
   DEFAULT_WAKE_TIMEOUT_MS,
   DshAgentWakeBridge,
+  DshSidebarWorkspaceSync,
+  evaluateExtraDirsFileAutoApproval,
   formatWakePrompt,
   isTailAgentWakeSessionId,
+  mountTailAgentApiRoutes,
   registerMouthTools,
   registerTailAgentTools,
+  resolveMouthWorkspaceLayout,
   WAKE_SESSION_PREFIX,
+  type DshWorkspaceLike,
+  type DshWorkspaceRegistryLike,
   type ForkRoomToLocalResult,
 };
 
@@ -60,6 +75,7 @@ export const name = 'tailagent';
 
 export interface Config {
   dataDir?: string;
+  homeWorkspacePath?: string;
   displayName?: string;
   agentHandle?: string;
   peerHost: string;
@@ -92,6 +108,7 @@ export interface Config {
 
 export const Config: Schema<Config> = Schema.object({
   dataDir: Schema.string().description('Data directory for Ed25519 identity and SQLite room storage (defaults to $DSH_HOME/tailagent).'),
+  homeWorkspacePath: Schema.string().description('Optional custom loadable TailAgent Home Workspace directory (defaults to <dataDir>/workspace).'),
   displayName: Schema.string().description('Human-readable display name advertised to peers.'),
   agentHandle: Schema.string().description('Agent @mention handle (lowercase letters, numbers, -, _).'),
   peerHost: Schema.string().default('0.0.0.0').description('Bind address for the dedicated authenticated peer port.'),
@@ -145,7 +162,9 @@ export class TailAgentService extends Service {
 
     this.node = new TailAgentNode({
       dataDir,
-      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.8.2',
+      autoCreatePrimaryRoom: true,
+      ...(config.homeWorkspacePath?.trim() ? { homeWorkspacePath: config.homeWorkspacePath.trim() } : {}),
+      pluginVersion: typeof __TAILAGENT_PLUGIN_VERSION__ === 'string' ? __TAILAGENT_PLUGIN_VERSION__ : '0.8.3',
       ...(config.displayName?.trim() ? { displayName: config.displayName.trim() } : {}),
       ...(config.agentHandle?.trim() ? { agentHandle: config.agentHandle.trim() } : {}),
       peerHost: config.peerHost,
@@ -183,6 +202,30 @@ export class TailAgentService extends Service {
       toolsCtx.effect(() => registerTailAgentTools(toolsCtx, this.node), 'tailagent: agent tools');
     });
 
+    let activeWorkspaceRegistry: DshWorkspaceRegistryLike | undefined;
+    const sidebarSync = new DshSidebarWorkspaceSync(
+      this.node,
+      () => activeWorkspaceRegistry,
+      createCordisLogger(this.ctx),
+    );
+
+    this.ctx.inject(['workspaceRegistry'], (wsCtx) => {
+      const reg = (wsCtx as unknown as { get(name: string): unknown }).get('workspaceRegistry') as
+        | DshWorkspaceRegistryLike
+        | undefined;
+      activeWorkspaceRegistry = reg;
+      void sidebarSync.syncOnStartup().catch((err) => {
+        wsCtx.logger('tailagent').warn('Failed to sync TailAgent Home Workspace to DSH sidebar', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+      wsCtx.effect(() => () => {
+        if (activeWorkspaceRegistry === reg) {
+          activeWorkspaceRegistry = undefined;
+        }
+      }, 'tailagent: dsh sidebar workspace sync');
+    });
+
     let activeWakeBridge: DshAgentWakeBridge | null = null;
     const roomContextController: RoomContextController = {
       resetRoomContext: async (roomId) => {
@@ -205,6 +248,37 @@ export class TailAgentService extends Service {
           throw new TailAgentError('DSH_AGENTS_UNAVAILABLE', 'DSH agent service is unavailable on this node', 503);
         }
         return activeWakeBridge.forkRoomToLocal(roomId);
+      },
+      setHomeWorkspace: async (input) => {
+        const updated = input.resetDefault === true
+          ? this.node.resetHomeWorkspace()
+          : this.node.setHomeWorkspace(input.path ?? '');
+        try {
+          return await sidebarSync.onHomeWorkspaceChanged(updated.path);
+        } catch (err) {
+          this.ctx.logger('tailagent').warn('Failed to sync switched TailAgent Home Workspace to DSH sidebar', {
+            path: updated.path,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return this.node.getHomeWorkspaceStatus();
+        }
+      },
+      updateHomeWorkspacePolicy: async (input) => {
+        if (input.autoApproveBoundWorkspaceFiles !== undefined) {
+          this.node.setAutoApproveBoundWorkspaceFiles(input.autoApproveBoundWorkspaceFiles);
+        }
+        if (input.syncHomeWorkspaceToDshSidebar !== undefined) {
+          try {
+            return await sidebarSync.onSyncPolicyChanged(input.syncHomeWorkspaceToDshSidebar);
+          } catch (err) {
+            this.ctx.logger('tailagent').warn('Failed to update DSH sidebar workspace sync policy', {
+              enabled: input.syncHomeWorkspaceToDshSidebar,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            return this.node.getHomeWorkspaceStatus();
+          }
+        }
+        return this.node.getHomeWorkspaceStatus();
       },
     };
 

@@ -14,6 +14,7 @@ import type {
   AgentToolApprovalDecision,
   GuestAgentPolicy,
   NodeAgentSettings,
+  Room,
   RoomAttachment,
   TaskPlanStepStatus,
 } from '../../shared/api.ts';
@@ -21,21 +22,22 @@ import type { ParsedMermaidGraph, ParsedMermaidNode } from '../../shared/playboo
 import { buildSlashDraftSpec, type SlashPlaybookEntry } from '../../shared/slash-catalog.ts';
 import type { TailAgentClientState, TailAgentClientStore } from '../store.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
-import { formatTemplate, isRoomGuestOnSelf, resolveActiveRoom } from '../utils.ts';
+import { canManageRoomInClient, formatTemplate, isRoomGuestOnSelf, resolveActiveRoom } from '../utils.ts';
 import { ChatPane } from './ChatPane.tsx';
 import {
   BindWorkspaceModal,
-  CloseRoomModal,
   CreateRoomModal,
   DismatchModal,
   EditProfileModal,
   InvitePeersModal,
   JoinLanRoomModal,
   PairingModal,
+  RemoveRoomModal,
   type RoomPeerSelection,
 } from './Modals.tsx';
 import { RightFloatingRail } from './RightFloatingRail.tsx';
 import { SettingsView } from './SettingsView.tsx';
+import { TaskPoolDetailModal, type TaskPoolInspectTarget } from './TaskPoolDetailModal.tsx';
 
 export interface TailAgentMainInjected {
   readonly store: TailAgentClientStore;
@@ -86,7 +88,7 @@ export function TailAgentApp({
   const [bindWsOpen, setBindWsOpen] = useState(false);
   const [joinLanOpen, setJoinLanOpen] = useState(false);
   const [inviteModal, setInviteModal] = useState<{ open: boolean; tab: 'tailnet' | 'lan' }>({ open: false, tab: 'tailnet' });
-  const [closeRoomOpen, setCloseRoomOpen] = useState(false);
+  const [removeRoomTarget, setRemoveRoomTarget] = useState<Room | null>(null);
   const [editProfileOpen, setEditProfileOpen] = useState(false);
   const [pairingModal, setPairingModal] = useState<{ open: boolean; tab: 'lan' | 'tailnet'; endpoint: string }>({
     open: false,
@@ -95,6 +97,7 @@ export function TailAgentApp({
   });
   const [dismatchTarget, setDismatchTarget] = useState<{ peerId: string; name: string } | null>(null);
   const [mentionReq, setMentionReq] = useState<{ handle: string; seq: number } | null>(null);
+  const [inspectTarget, setInspectTarget] = useState<TaskPoolInspectTarget | null>(null);
 
   const requestMention = useCallback((handle: string) => {
     setMentionReq((prev) => ({ handle, seq: (prev?.seq ?? 0) + 1 }));
@@ -235,6 +238,34 @@ export function TailAgentApp({
       store.showToast(t('toast.settingsSaved'), 'success');
     } catch (err) {
       store.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }, [store, t]);
+
+  const handleSetHomeWorkspace = useCallback(async (input: { readonly path?: string; readonly resetDefault?: boolean }) => {
+    try {
+      await store.setHomeWorkspace(input);
+      store.showToast(t(input.resetDefault ? 'toast.homeWsReset' : 'toast.homeWsSwitched'), 'success');
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
+    }
+  }, [store, t]);
+
+  const handleUpdateHomeWorkspacePolicy = useCallback(async (policy: {
+    readonly autoApproveBoundWorkspaceFiles?: boolean;
+    readonly syncHomeWorkspaceToDshSidebar?: boolean;
+  }) => {
+    try {
+      await store.updateHomeWorkspacePolicy(policy);
+      store.showToast(
+        policy.syncHomeWorkspaceToDshSidebar !== undefined && policy.autoApproveBoundWorkspaceFiles === undefined
+          ? t('toast.homeWsSidebarSyncUpdated')
+          : t('toast.homeWsPolicyUpdated'),
+        'info',
+      );
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
     }
   }, [store, t]);
 
@@ -576,12 +607,18 @@ export function TailAgentApp({
     }
   }, [store, t]);
 
-  const handleConfirmCloseRoom = useCallback(async (roomId: string) => {
+  const handleConfirmRemoveRoom = useCallback(async (target: Room, canManage: boolean) => {
     try {
-      await store.closeRoom(roomId, 'owner-closed');
-      store.showToast(t('toast.roomClosed'), 'warning');
+      if (canManage) {
+        await store.deleteRoom(target.roomId, 'owner-deleted');
+        store.showToast(formatTemplate(t('toast.roomDeleted'), { room: target.name }), 'info');
+      } else {
+        await store.leaveRoom(target.roomId);
+        store.showToast(formatTemplate(t('toast.roomLeft'), { room: target.name }), 'info');
+      }
     } catch (err) {
       store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
     }
   }, [store, t]);
 
@@ -627,6 +664,16 @@ export function TailAgentApp({
       const res = await store.forkRoomToLocal(roomId);
       const shortId = res.sessionId.slice(0, 16);
       store.showToast(formatTemplate(t('toast.contextForked'), { sessionId: shortId }), 'success');
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+      throw err;
+    }
+  }, [store, t]);
+
+  const handleForceCloseBoard = useCallback(async (boardRoomId: string, summary?: string) => {
+    try {
+      await store.forceCloseEphemeralBoard(boardRoomId, summary);
+      store.showToast(t('swarm.toastBoardClosed'), 'info');
     } catch (err) {
       store.showToast(err instanceof Error ? err.message : String(err), 'error');
       throw err;
@@ -689,6 +736,7 @@ export function TailAgentApp({
             snapshot={state.snapshot}
             room={activeRoom}
             roomContext={activeRoomContext}
+            ephemeralBoards={state.snapshot?.ephemeralBoards ?? []}
             messages={messages}
             workingAgents={activeRoom ? (state.agentStatusesByRoom[activeRoom.roomId] ?? []) : []}
             loadingMessages={state.loadingMessages}
@@ -704,7 +752,8 @@ export function TailAgentApp({
             onRecordPlaybookUsage={store.recordPlaybookUsage}
             onDraftTaskFromSlash={handleDraftTaskFromSlash}
             onOpenCreateRoom={() => setCreateRoomOpen(true)}
-            onOpenCloseRoom={() => setCloseRoomOpen(true)}
+            onOpenRemoveRoom={(targetRoom) => setRemoveRoomTarget(targetRoom)}
+            onInspectBoard={(boardId) => setInspectTarget({ kind: 'board', boardId })}
             onChangeGuestPolicy={handleChangeGuestPolicy}
             onRevokeInvite={handleRevokeLanInvite}
             onApproveKnock={handleApproveKnock}
@@ -723,15 +772,14 @@ export function TailAgentApp({
             open={showDrawer}
             expanded={state.rightDrawerExpanded}
             room={activeRoom}
-            rooms={state.snapshot?.rooms ?? []}
-            selectedRoomId={state.selectedRoomId}
-            unreadByRoom={state.unreadByRoom}
             settingsAlertCount={settingsAlertCount}
             snapshot={state.snapshot}
             roomWorkspaces={roomWorkspaces}
             handSessions={state.snapshot?.handSessions ?? []}
             workingAgents={activeRoom ? (state.agentStatusesByRoom[activeRoom.roomId] ?? []) : []}
             tasks={roomTasks}
+            localTaskPool={state.snapshot?.localTaskPool ?? []}
+            remoteTaskProjections={state.snapshot?.remoteTaskProjections ?? []}
             selectedTaskId={selectedTaskId}
             taskDetailById={state.taskDetailById}
             playbooks={state.playbooks}
@@ -741,9 +789,6 @@ export function TailAgentApp({
               if (showDrawer) store.toggleMemberDrawer();
             }}
             onOpenSettings={() => store.setActiveView('settings')}
-            onSelectRoom={store.selectRoom}
-            onOpenCreateRoom={() => setCreateRoomOpen(true)}
-            onOpenJoinLanRoom={() => setJoinLanOpen(true)}
             onOpenInvite={(tab = 'tailnet') => setInviteModal({ open: true, tab })}
             onMention={requestMention}
             onRequestDismatch={(peerId, name) => setDismatchTarget({ peerId, name })}
@@ -752,6 +797,7 @@ export function TailAgentApp({
             onSelectTask={(taskId) => {
               if (activeRoom) store.selectTask(activeRoom.roomId, taskId);
             }}
+            onInspectTaskPool={(target) => setInspectTarget(target)}
             onLoadTaskDetail={store.loadTaskDetail}
             onCreateTask={handleCreateTask}
             onReviseTask={handleReviseTask}
@@ -789,6 +835,8 @@ export function TailAgentApp({
           onBack={() => store.setActiveView('rooms')}
           onUpdateProfile={handleUpdateProfile}
           onUpdateNodeSettings={handleUpdateNodeSettings}
+          onSetHomeWorkspace={handleSetHomeWorkspace}
+          onUpdateHomeWorkspacePolicy={handleUpdateHomeWorkspacePolicy}
           onQuickGenerateCode={() => void handleQuickGenerateCode()}
           onOpenPairing={(tab, prefillEndpoint = '') =>
             setPairingModal({ open: true, tab, endpoint: prefillEndpoint })
@@ -866,11 +914,12 @@ export function TailAgentApp({
         onClearKnock={store.clearPendingKnockClient}
       />
 
-      <CloseRoomModal
-        room={closeRoomOpen ? activeRoom : null}
+      <RemoveRoomModal
+        room={removeRoomTarget}
+        canManage={canManageRoomInClient(removeRoomTarget, state.snapshot)}
         t={t}
-        onClose={() => setCloseRoomOpen(false)}
-        onConfirm={handleConfirmCloseRoom}
+        onClose={() => setRemoveRoomTarget(null)}
+        onConfirm={handleConfirmRemoveRoom}
       />
 
       <EditProfileModal
@@ -899,6 +948,18 @@ export function TailAgentApp({
         t={t}
         onClose={() => setDismatchTarget(null)}
         onConfirm={handleConfirmDismatch}
+      />
+
+      <TaskPoolDetailModal
+        target={inspectTarget}
+        ephemeralBoards={state.snapshot?.ephemeralBoards ?? []}
+        taskInspectCache={state.taskPoolInspectById}
+        boardTranscriptCache={state.boardTranscriptById}
+        t={t}
+        onClose={() => setInspectTarget(null)}
+        onInspectTask={store.inspectTaskPoolEntry}
+        onInspectBoard={store.inspectEphemeralBoard}
+        onForceCloseBoard={handleForceCloseBoard}
       />
 
       {state.toast && (

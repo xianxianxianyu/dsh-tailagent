@@ -14,6 +14,15 @@ import {
 import { listLocalLanIpv4s, MdnsDiscovery } from './discovery/mdns.ts';
 import { SystemTailscaleClient, TailnetDiscovery, type TailscaleClient } from './discovery/tailscale.ts';
 import {
+  appendNodeMemory as appendHomeNodeMemory,
+  appendRoomMemory as appendHomeRoomMemory,
+  ensureHomeWorkspaceStructure,
+  inspectHomeWorkspaceStatus,
+  readHomeWorkspaceMemorySnapshot as readHomeMemorySnapshot,
+  validateAndCanonicalizeHomeWorkspacePath,
+  writeRoomArtifact as writeHomeRoomArtifact,
+} from './home-workspace.ts';
+import {
   loadOrCreateIdentity,
   saveIdentityFile,
   verifyEd25519Signature,
@@ -45,6 +54,24 @@ import { PlaybookRegistry } from './playbooks.ts';
 import { RoomEngine } from './rooms.ts';
 import { RoomRouter } from './router.ts';
 import { TailAgentStorage } from './storage.ts';
+import {
+  SwarmBoardController,
+  type CloseEphemeralBoardInput,
+  type CloseEphemeralBoardResult,
+  type CreateEphemeralBoardInput,
+  type PostBoardMessageInput,
+  type ReadBoardMessagesInput,
+  type ReadBoardMessagesResult,
+} from './swarm-boards.ts';
+import {
+  LocalTaskPoolManager,
+  type TaskInspectResult,
+  type TaskLookupInput,
+  type TaskLookupMatch,
+  type TaskRunExecutor,
+  type TaskRunInput,
+  type TaskRunResult,
+} from './task-pool.ts';
 import { PeerTransport } from './transport.ts';
 import { WorkspaceManager } from './workspaces.ts';
 import {
@@ -85,8 +112,11 @@ import {
   type FleetSnapshot,
   type GuestAgentPolicy,
   type HandSessionRecord,
+  type HomeWorkspaceMemorySnapshot,
+  type HomeWorkspaceStatus,
   type InviteId,
   type KnockId,
+  type LocalTaskPoolEntry,
   type Logger,
   type MaintenanceAuditRecord,
   type MatchedPeer,
@@ -114,6 +144,7 @@ import {
   type RoomKnockRecord,
   type RoomKnockStatus,
   type RoomMessage,
+  type RoomTombstone,
   type RoomWorkspaceBindingView,
   type StealthHelloInfo,
   type TailAgentEvent,
@@ -123,6 +154,7 @@ import {
   type TaskId,
   type TaskMode,
   type TaskPlanStepStatus,
+  type TaskPoolProjection,
   type TaskRecord,
   type TaskRevisionAuthorKind,
   type TaskRevisionRecord,
@@ -156,6 +188,8 @@ export class TailAgentNode {
   private readonly transport: PeerTransport;
   private readonly router: RoomRouter;
   private readonly rooms: RoomEngine;
+  private readonly swarmBoards: SwarmBoardController;
+  private readonly taskPool: LocalTaskPoolManager;
   private readonly playbooks: PlaybookRegistry;
   private readonly workspaceManager: WorkspaceManager;
   private readonly controlShell: DeterministicControlShell;
@@ -167,6 +201,12 @@ export class TailAgentNode {
   private crossNodeDispatcher!: CrossNodeDispatcher;
   private readonly brainAutoDispatch: boolean;
   private nodeSettings: NodeAgentSettings;
+  private readonly defaultHomeWorkspacePath: string;
+  private homeWorkspacePath: string;
+  private autoApproveBoundWorkspaceFiles: boolean;
+  private syncHomeWorkspaceToDshSidebar: boolean;
+  private dshSidebarRegisteredPath: string | null;
+  private dshSidebarWorkspaceId: string | null;
   private readonly tailscaleClient: TailscaleClient;
   private readonly tailnetDiscovery: TailnetDiscovery | null;
   private readonly mdnsDiscovery: MdnsDiscovery | null;
@@ -176,6 +216,7 @@ export class TailAgentNode {
   private readonly knockWaiters = new Map<KnockId, Set<() => void>>();
   private readonly activeKnockPollers = new Map<KnockId, AbortController>();
   private inviteExpiryTimer: NodeJS.Timeout | null = null;
+  private boardTtlSweepTimer: NodeJS.Timeout | null = null;
   private started = false;
   private stopped = false;
 
@@ -223,6 +264,28 @@ export class TailAgentNode {
       handCli: savedSettings?.handCli ?? configDefaults.handCli ?? DEFAULT_NODE_AGENT_SETTINGS.handCli,
       handModel: savedSettings?.handModel ?? configDefaults.handModel ?? DEFAULT_NODE_AGENT_SETTINGS.handModel,
     };
+
+    this.defaultHomeWorkspacePath = join(config.dataDir, 'workspace');
+    const savedHomeWs = this.storage.getHomeWorkspaceConfig();
+    this.autoApproveBoundWorkspaceFiles = savedHomeWs.autoApproveBoundWorkspaceFiles;
+    this.syncHomeWorkspaceToDshSidebar = savedHomeWs.syncHomeWorkspaceToDshSidebar;
+    this.dshSidebarRegisteredPath = savedHomeWs.dshSidebarRegisteredPath;
+    this.dshSidebarWorkspaceId = savedHomeWs.dshSidebarWorkspaceId;
+    const candidateHomePath =
+      savedHomeWs.homeWorkspacePath ||
+      config.homeWorkspacePath?.trim() ||
+      process.env.TAILAGENT_HOME_WORKSPACE?.trim() ||
+      this.defaultHomeWorkspacePath;
+    try {
+      this.homeWorkspacePath = ensureHomeWorkspaceStructure(candidateHomePath);
+    } catch (err) {
+      this.logger.warn('TailAgent invalid configured home workspace path, falling back to default', {
+        candidateHomePath,
+        fallback: this.defaultHomeWorkspacePath,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      this.homeWorkspacePath = ensureHomeWorkspaceStructure(this.defaultHomeWorkspacePath);
+    }
 
     this.playbooks = new PlaybookRegistry({
       ...(config.moyuBin?.trim() ? { moyuBin: config.moyuBin.trim() } : {}),
@@ -583,10 +646,16 @@ export class TailAgentNode {
             return;
           }
           this.emit({ type: 'peer.connection', peerId: auth.peerId, connected: true });
+          if (this.rooms.isSameAccountPeer(auth.peerId)) {
+            if (this.storage.getPrimaryRoom() || this.config.autoCreatePrimaryRoom === true) {
+              this.rooms.ensurePrimaryPersonalRoom();
+            }
+          }
           this.rooms.syncRoomsToPeer(auth.peerId);
           if (this.rooms.isSameAccountPeer(auth.peerId)) {
             this.fleetTelemetry.sendToPeer(auth.peerId);
             this.fleetTelemetry.requestFromPeer(auth.peerId);
+            this.broadcastTaskPoolProjectionsToPeer(auth.peerId);
           }
         },
         onWsDisconnected: (auth) => {
@@ -604,11 +673,21 @@ export class TailAgentNode {
           }
           this.rooms.clearPeerAgentStatuses(auth.peerId);
           this.fleetTelemetry.clearPeer(auth.peerId);
+          this.taskPool.clearRemoteProjectionsForPeer(auth.peerId);
           this.emit({ type: 'peer.connection', peerId: auth.peerId, connected: false });
         },
         onWsFrame: (auth, frame) => {
           if (auth.kind === 'trusted' && frame.type === 'peer.dismatched') {
             this.handleRemoteDismatched(auth.peerId, frame.reason);
+            return;
+          }
+          if (
+            auth.kind === 'trusted' &&
+            frame.type === 'task.projection'
+          ) {
+            if (this.rooms.isSameAccountPeer(auth.peerId) && frame.projection.ownerPeerId === auth.peerId) {
+              this.taskPool.recordRemoteProjection(frame.projection);
+            }
             return;
           }
           if (
@@ -650,8 +729,22 @@ export class TailAgentNode {
       resolvePeerTailscaleLogin: (peerId) => this.resolvePeerTailscaleLogin(peerId),
       resolvePeerDisplayName: (peerId) => this.resolvePeerDisplayName(peerId),
       callbacks: {
-        onRoomUpdated: (room) => this.emit({ type: 'room.updated', room }),
+        onRoomUpdated: (room) =>
+          this.emit({
+            type: 'room.updated',
+            room: { ...room, canManage: this.rooms.canManageRoom(room, this.identity.peerId) },
+          }),
         onRoomClosed: (roomId, reason) => this.emit({ type: 'room.closed', roomId, reason }),
+        onRoomDeleted: ({ roomId, deletedByPeerId, deletedAt, reason, rejectedKnockIds }) => {
+          for (const knockId of rejectedKnockIds) {
+            this.notifyKnockWaiters(knockId);
+            this.emit({ type: 'room.knock_resolved', knockId, roomId, status: 'rejected' });
+          }
+          this.syncMdnsInviteAdvertising();
+          this.emitInvitesUpdated();
+          this.fleetTelemetry?.scheduleBroadcast();
+          this.emit({ type: 'room.deleted', roomId, deletedByPeerId, deletedAt, reason });
+        },
         onRoomMessage: (message) => this.emit({ type: 'room.message', message }),
         onCircuitBreaker: (roomId, chainId, hop, maxHops) =>
           this.emit({ type: 'room.circuit_breaker', roomId, chainId, hop, maxHops }),
@@ -662,6 +755,7 @@ export class TailAgentNode {
           this.emit({ type: 'room.agent_approval_resolved', approvalId, roomId, status }),
         onRoomGuestRevoked: (roomId, peerId, reason) =>
           this.emit({ type: 'room.guest_revoked', roomId, peerId, reason }),
+        onBoardClosed: (event) => this.emit({ type: 'board.closed', ...event }),
         onGuestPromotedByHost: (_roomId, hostPeer: WsPromotedHostPeer) => {
           const peer = this.pairing.pinMatchedPeer({
             peerId: hostPeer.peerId,
@@ -675,6 +769,43 @@ export class TailAgentNode {
           this.transport.connectToPeer(peer.peerId);
         },
       },
+    });
+
+    this.taskPool = new LocalTaskPoolManager({
+      identity: this.identity,
+      storage: this.storage,
+      getHomeWorkspacePath: () => this.homeWorkspacePath,
+      now: this.now,
+      onTaskPoolChanged: (entries, projection) => {
+        if (projection) {
+          this.broadcastTaskPoolProjection(projection);
+        }
+        this.emit({
+          type: 'task_pool.updated',
+          entries,
+          remoteProjections: this.taskPool.listRemoteProjections(),
+        });
+      },
+    });
+
+    this.swarmBoards = new SwarmBoardController({
+      identity: this.identity,
+      storage: this.storage,
+      rooms: this.rooms,
+      now: this.now,
+      listBusyTaskIdsForBoard: (roomId) => this.taskPool.listBusyTaskIdsForBoard(roomId),
+      appendBoardCloseSummaryToMemory: ({ roomId, roomName, summary }) =>
+        appendHomeRoomMemory({
+          homePath: this.homeWorkspacePath,
+          roomId,
+          roomName,
+          content: summary,
+          section: 'Board Close Summary',
+        }),
+      onBoardUpdated: (board) => this.emit({ type: 'board.updated', board }),
+      onBoardClosed: (event) => this.emit({ type: 'board.closed', ...event }),
+      broadcastBoardClosed: (room, summary, closedAt) =>
+        this.rooms.broadcastBoardClosed(room, summary, closedAt),
     });
 
     this.fleetTelemetry = new FleetTelemetryManager({
@@ -782,25 +913,43 @@ export class TailAgentNode {
     readonly mimeType?: string;
     readonly width?: number;
     readonly height?: number;
+    readonly durationSec?: number;
   }): Promise<RoomAttachment> {
     const safeName = sanitizeAttachmentFilename(input.name);
-    const mimeType = normalizeMimeType(input.mimeType, safeName);
     const stored = input.stream
       ? await this.blobs.putStream(input.stream)
       : await this.blobs.putBuffer(input.data ?? new Uint8Array(0));
+    const { mimeType, kind } = this.blobs.sniffBlobMime(stored.sha256, safeName, input.mimeType);
     const sniffed =
       input.width && input.width > 0 && input.height && input.height > 0
         ? { width: Math.floor(input.width), height: Math.floor(input.height) }
         : this.blobs.peekImageDimensions(stored.sha256, mimeType);
+    const durationSec =
+      input.durationSec !== undefined &&
+      Number.isFinite(input.durationSec) &&
+      input.durationSec >= 0 &&
+      input.durationSec <= 604_800
+        ? Math.round(input.durationSec * 100) / 100
+        : undefined;
     return {
       attachmentId: parseAttachmentId(`att_${randomBytes(10).toString('base64url')}`),
       sha256: stored.sha256,
       name: safeName,
       mimeType,
+      kind,
       sizeBytes: stored.sizeBytes,
       originPeerId: this.identity.peerId,
       ...(sniffed ? { width: sniffed.width, height: sniffed.height } : {}),
+      ...(durationSec !== undefined ? { durationSec } : {}),
     };
+  }
+
+  sniffLocalBlobMime(
+    sha256: string,
+    fallbackName: string,
+    declaredMime?: string,
+  ): { readonly mimeType: string; readonly kind: 'image' | 'video' | 'audio' | 'file' } {
+    return this.blobs.sniffBlobMime(sha256, fallbackName, declaredMime);
   }
 
   hasLocalBlob(sha256: string): boolean {
@@ -1298,11 +1447,18 @@ export class TailAgentNode {
     for (const room of this.rooms.normalizeAllRooms()) {
       this.emit({ type: 'room.updated', room });
     }
+    if (this.config.autoCreatePrimaryRoom === true) {
+      this.rooms.ensurePrimaryPersonalRoom();
+    }
     this.syncMdnsInviteAdvertising();
     this.transport.connectAllMatchedPeers();
     this.transport.connectAllRoomHostGrants();
     this.brainScheduler.start();
     this.gcAuditor.start();
+    this.boardTtlSweepTimer = setInterval(() => {
+      void this.sweepExpiredEphemeralBoards().catch(() => {});
+    }, 5 * 60_000);
+    this.boardTtlSweepTimer.unref();
     void this.playbooks.list().catch(() => {});
     this.started = true;
     this.logger.info('TailAgent node started', {
@@ -1318,6 +1474,10 @@ export class TailAgentNode {
     if (this.inviteExpiryTimer) {
       clearTimeout(this.inviteExpiryTimer);
       this.inviteExpiryTimer = null;
+    }
+    if (this.boardTtlSweepTimer) {
+      clearInterval(this.boardTtlSweepTimer);
+      this.boardTtlSweepTimer = null;
     }
     for (const ac of this.activeKnockPollers.values()) {
       ac.abort();
@@ -1370,7 +1530,12 @@ export class TailAgentNode {
       roomGuests: this.listRoomGrants(),
       agentStatuses: this.rooms.listAgentStatuses(),
       rooms: this.rooms.listRooms(),
+      primaryRoomId: this.storage.getPrimaryRoom()?.roomId ?? null,
+      ephemeralBoards: this.listEphemeralBoards(),
+      localTaskPool: this.listLocalTaskPool({ includeClosed: true }),
+      remoteTaskProjections: this.listRemoteTaskProjections(),
       roomWakeEpochs: this.storage.listRoomWakeEpochs(),
+      homeWorkspace: this.getHomeWorkspaceStatus(),
       nodeSettings: this.getNodeSettings(),
       projects: this.listProjects(),
       workspaces: this.listWorkspaces(),
@@ -1385,6 +1550,257 @@ export class TailAgentNode {
 
   getNodeSettings(): NodeAgentSettings {
     return { ...this.nodeSettings };
+  }
+
+  getHomeWorkspacePath(): string {
+    return this.homeWorkspacePath;
+  }
+
+  isAutoApproveBoundWorkspaceFilesEnabled(): boolean {
+    return this.autoApproveBoundWorkspaceFiles;
+  }
+
+  isSyncHomeWorkspaceToDshSidebarEnabled(): boolean {
+    return this.syncHomeWorkspaceToDshSidebar;
+  }
+
+  getDshSidebarRegistration(): {
+    readonly registeredPath: string | null;
+    readonly workspaceId: string | null;
+  } {
+    return {
+      registeredPath: this.dshSidebarRegisteredPath,
+      workspaceId: this.dshSidebarWorkspaceId,
+    };
+  }
+
+  isSameAccountPeer(peerId: PeerId): boolean {
+    return this.rooms.isSameAccountPeer(peerId);
+  }
+
+  getHomeWorkspaceStatus(): HomeWorkspaceStatus {
+    return inspectHomeWorkspaceStatus({
+      path: this.homeWorkspacePath,
+      defaultPath: this.defaultHomeWorkspacePath,
+      autoApproveBoundWorkspaceFiles: this.autoApproveBoundWorkspaceFiles,
+      syncHomeWorkspaceToDshSidebar: this.syncHomeWorkspaceToDshSidebar,
+      dshSidebarWorkspaceId: this.dshSidebarWorkspaceId,
+    });
+  }
+
+  setHomeWorkspace(rawPath: string): HomeWorkspaceStatus {
+    const validated = validateAndCanonicalizeHomeWorkspacePath(rawPath);
+    const initialized = ensureHomeWorkspaceStructure(validated);
+    this.homeWorkspacePath = initialized;
+    this.storage.setHomeWorkspacePath(
+      initialized,
+      { displayName: this.identity.displayName, agentHandle: this.identity.agentHandle },
+      this.now(),
+    );
+    const status = this.getHomeWorkspaceStatus();
+    this.emit({ type: 'home_workspace.changed', homeWorkspace: status });
+    return status;
+  }
+
+  resetHomeWorkspace(): HomeWorkspaceStatus {
+    const initialized = ensureHomeWorkspaceStructure(this.defaultHomeWorkspacePath);
+    this.homeWorkspacePath = initialized;
+    this.storage.setHomeWorkspacePath(
+      null,
+      { displayName: this.identity.displayName, agentHandle: this.identity.agentHandle },
+      this.now(),
+    );
+    const status = this.getHomeWorkspaceStatus();
+    this.emit({ type: 'home_workspace.changed', homeWorkspace: status });
+    return status;
+  }
+
+  setAutoApproveBoundWorkspaceFiles(enabled: boolean): HomeWorkspaceStatus {
+    this.autoApproveBoundWorkspaceFiles = Boolean(enabled);
+    this.storage.setAutoApproveBoundWorkspaceFiles(
+      this.autoApproveBoundWorkspaceFiles,
+      { displayName: this.identity.displayName, agentHandle: this.identity.agentHandle },
+      this.now(),
+    );
+    const status = this.getHomeWorkspaceStatus();
+    this.emit({ type: 'home_workspace.changed', homeWorkspace: status });
+    return status;
+  }
+
+  setSyncHomeWorkspaceToDshSidebar(enabled: boolean): HomeWorkspaceStatus {
+    this.syncHomeWorkspaceToDshSidebar = Boolean(enabled);
+    this.storage.setSyncHomeWorkspaceToDshSidebar(
+      this.syncHomeWorkspaceToDshSidebar,
+      { displayName: this.identity.displayName, agentHandle: this.identity.agentHandle },
+      this.now(),
+    );
+    const status = this.getHomeWorkspaceStatus();
+    this.emit({ type: 'home_workspace.changed', homeWorkspace: status });
+    return status;
+  }
+
+  setDshSidebarRegistration(input: {
+    readonly registeredPath: string | null;
+    readonly workspaceId: string | null;
+  }): HomeWorkspaceStatus {
+    const prevWorkspaceId = this.dshSidebarWorkspaceId;
+    this.dshSidebarRegisteredPath = input.registeredPath?.trim() || null;
+    this.dshSidebarWorkspaceId = input.workspaceId?.trim() || null;
+    this.storage.setDshSidebarRegistration(
+      {
+        registeredPath: this.dshSidebarRegisteredPath,
+        workspaceId: this.dshSidebarWorkspaceId,
+      },
+      { displayName: this.identity.displayName, agentHandle: this.identity.agentHandle },
+      this.now(),
+    );
+    const status = this.getHomeWorkspaceStatus();
+    if (prevWorkspaceId !== this.dshSidebarWorkspaceId) {
+      this.emit({ type: 'home_workspace.changed', homeWorkspace: status });
+    }
+    return status;
+  }
+
+  readHomeWorkspaceMemorySnapshot(roomId: RoomId): HomeWorkspaceMemorySnapshot {
+    const room = this.storage.getRoom(roomId);
+    if (!room) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${roomId}`, 404);
+    }
+    return readHomeMemorySnapshot(this.homeWorkspacePath, roomId, room.name);
+  }
+
+  appendRoomMemory(input: {
+    readonly roomId: RoomId;
+    readonly content: string;
+    readonly section?: string;
+  }): { readonly path: string; readonly sizeBytes: number } {
+    const room = this.storage.getRoom(input.roomId);
+    if (!room) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${input.roomId}`, 404);
+    }
+    return appendHomeRoomMemory({
+      homePath: this.homeWorkspacePath,
+      roomId: room.roomId,
+      roomName: room.name,
+      content: input.content,
+      ...(input.section !== undefined ? { section: input.section } : {}),
+    });
+  }
+
+  appendNodeMemory(input: {
+    readonly content: string;
+    readonly section?: string;
+  }): { readonly path: string; readonly sizeBytes: number } {
+    return appendHomeNodeMemory({
+      homePath: this.homeWorkspacePath,
+      content: input.content,
+      ...(input.section !== undefined ? { section: input.section } : {}),
+    });
+  }
+
+  writeRoomArtifact(input: {
+    readonly roomId: RoomId;
+    readonly filename: string;
+    readonly content: string;
+  }): { readonly path: string; readonly relativePath: string; readonly sizeBytes: number } {
+    const room = this.storage.getRoom(input.roomId);
+    if (!room) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${input.roomId}`, 404);
+    }
+    return writeHomeRoomArtifact({
+      homePath: this.homeWorkspacePath,
+      roomId: room.roomId,
+      roomName: room.name,
+      filename: input.filename,
+      content: input.content,
+    });
+  }
+
+  freezeRoomWakeEpochMemory(roomId: RoomId): import('./types.ts').RoomWakeEpochRecord {
+    const current = this.storage.getRoomWakeEpoch(roomId, this.now());
+    if (typeof current.frozenMemoryMd === 'string' && current.frozenMemoryMd.length > 0) {
+      return current;
+    }
+    const snapshot = this.readHomeWorkspaceMemorySnapshot(roomId);
+    const updated = this.storage.setRoomWakeEpochFrozenMemory(roomId, snapshot.renderedMarkdown, this.now());
+    this.emit({ type: 'room.context_updated', roomId, context: updated });
+    return updated;
+  }
+
+  private broadcastTaskPoolProjection(projection: TaskPoolProjection): void {
+    for (const peer of this.storage.listPeers()) {
+      if (this.rooms.isSameAccountPeer(peer.peerId)) {
+        this.transport.sendFrame(peer.peerId, { type: 'task.projection', projection });
+      }
+    }
+  }
+
+  private broadcastTaskPoolProjectionsToPeer(peerId: PeerId): void {
+    for (const entry of this.taskPool.listEntries({ includeClosed: true })) {
+      this.transport.sendFrame(peerId, {
+        type: 'task.projection',
+        projection: this.taskPool.toProjection(entry),
+      });
+    }
+  }
+
+  ensurePrimaryPersonalRoom(): Room {
+    return this.rooms.ensurePrimaryPersonalRoom();
+  }
+
+  getPrimaryPersonalRoom(): Room | undefined {
+    const existing = this.storage.getPrimaryRoom();
+    return existing ? { ...existing, canManage: this.rooms.canManageRoom(existing, this.identity.peerId) } : undefined;
+  }
+
+  listEphemeralBoards(options?: { readonly activeOnly?: boolean }): Room[] {
+    return this.storage
+      .listEphemeralBoards(options)
+      .map((room) => ({ ...room, canManage: this.rooms.canManageRoom(room, this.identity.peerId) }));
+  }
+
+  createEphemeralBoard(input: CreateEphemeralBoardInput): Room {
+    return this.swarmBoards.createEphemeralBoard(input);
+  }
+
+  postBoardMessage(input: PostBoardMessageInput): Promise<RoomMessage> {
+    return this.swarmBoards.postBoardMessage(input);
+  }
+
+  readBoardMessages(input: ReadBoardMessagesInput): ReadBoardMessagesResult {
+    return this.swarmBoards.readBoardMessages(input);
+  }
+
+  closeEphemeralBoard(input: CloseEphemeralBoardInput): Promise<CloseEphemeralBoardResult> {
+    return this.swarmBoards.closeEphemeralBoard(input);
+  }
+
+  sweepExpiredEphemeralBoards(): Promise<readonly RoomId[]> {
+    return this.swarmBoards.sweepExpiredEphemeralBoards();
+  }
+
+  setLocalTaskPoolExecutor(executor: TaskRunExecutor | null): void {
+    this.taskPool.setDefaultExecutor(executor);
+  }
+
+  listLocalTaskPool(options?: { readonly includeClosed?: boolean }): LocalTaskPoolEntry[] {
+    return this.taskPool.listEntries(options);
+  }
+
+  listRemoteTaskProjections(): TaskPoolProjection[] {
+    return this.taskPool.listRemoteProjections();
+  }
+
+  taskLookup(input?: TaskLookupInput): readonly TaskLookupMatch[] {
+    return this.taskPool.taskLookup(input);
+  }
+
+  taskRun(input: TaskRunInput): Promise<TaskRunResult> {
+    return this.taskPool.taskRun(input);
+  }
+
+  taskInspect(input: { readonly taskId: string }): TaskInspectResult {
+    return this.taskPool.taskInspect(input);
   }
 
   updateNodeSettings(patch: Partial<NodeAgentSettings>): NodeAgentSettings {
@@ -2565,6 +2981,32 @@ export class TailAgentNode {
     return closed;
   }
 
+  canManageRoom(room: Room, actorPeerId: PeerId = this.identity.peerId): boolean {
+    return this.rooms.canManageRoom(room, actorPeerId);
+  }
+
+  deleteRoom(
+    roomId: RoomId,
+    reason = 'owner-deleted',
+  ): { readonly ok: true; readonly roomId: RoomId; readonly tombstone: RoomTombstone } {
+    return this.rooms.deleteRoom(roomId, reason);
+  }
+
+  leaveRoom(
+    roomId: RoomId,
+    reason = 'member-left',
+  ): { readonly ok: true; readonly roomId: RoomId; readonly tombstone: RoomTombstone } {
+    return this.rooms.leaveRoom(roomId, reason);
+  }
+
+  getRoomTombstone(roomId: RoomId): RoomTombstone | undefined {
+    return this.storage.getRoomTombstone(roomId);
+  }
+
+  isRoomTombstoned(roomId: RoomId): boolean {
+    return this.storage.isRoomTombstoned(roomId);
+  }
+
   private emitInvitesUpdated(): void {
     const invites = this.listActiveRoomInvites();
     this.emit({ type: 'invite.updated', invites, lanStealth: invites.length === 0 });
@@ -2574,6 +3016,10 @@ export class TailAgentNode {
     if (this.inviteExpiryTimer) {
       clearTimeout(this.inviteExpiryTimer);
       this.inviteExpiryTimer = null;
+    }
+    if (this.boardTtlSweepTimer) {
+      clearInterval(this.boardTtlSweepTimer);
+      this.boardTtlSweepTimer = null;
     }
     if (this.stopped) return;
     const nowMs = this.now();

@@ -26,6 +26,20 @@ import type {
   HandSessionRecord,
   HandSessionRole,
   HandSessionStatus,
+  HomeWorkspaceMemorySnapshot,
+  HomeWorkspaceStatus,
+  LocalTaskLeaseState,
+  LocalTaskPoolEntry,
+  LocalTaskReuseDecision,
+  LocalTaskRunMode,
+  LocalTaskRunnerKind,
+  LocalTaskWorkSession,
+  BoardCallStackFrame,
+  BoardState,
+  ReadBoardMessagesResult,
+  RoomKind,
+  TaskInspectResult,
+  TaskPoolProjection,
   MaintenanceAuditKind,
   MaintenanceAuditRecord,
   MaintenanceAuditStatus,
@@ -52,11 +66,13 @@ import type {
   PublicNodeInfo,
   Room,
   RoomAttachment,
+  RoomAttachmentKind,
   RoomGrantRecord,
   RoomInviteRecord,
   RoomKnockRecord,
   RoomMember,
   RoomMessage,
+  RoomTombstone,
   RoomWakeEpochRecord,
   RoomWakeRotationReason,
   RoomWorkspaceBinding,
@@ -106,6 +122,20 @@ export type {
   HandSessionRecord,
   HandSessionRole,
   HandSessionStatus,
+  HomeWorkspaceMemorySnapshot,
+  HomeWorkspaceStatus,
+  LocalTaskLeaseState,
+  LocalTaskPoolEntry,
+  LocalTaskReuseDecision,
+  LocalTaskRunMode,
+  LocalTaskRunnerKind,
+  LocalTaskWorkSession,
+  BoardCallStackFrame,
+  BoardState,
+  ReadBoardMessagesResult,
+  RoomKind,
+  TaskInspectResult,
+  TaskPoolProjection,
   MaintenanceAuditKind,
   MaintenanceAuditRecord,
   MaintenanceAuditStatus,
@@ -132,11 +162,13 @@ export type {
   PublicNodeInfo,
   Room,
   RoomAttachment,
+  RoomAttachmentKind,
   RoomGrantRecord,
   RoomInviteRecord,
   RoomKnockRecord,
   RoomMember,
   RoomMessage,
+  RoomTombstone,
   RoomWakeEpochRecord,
   RoomWakeRotationReason,
   RoomWorkspaceBinding,
@@ -304,6 +336,14 @@ export interface TailAgentRpcMap {
   closeRoom: {
     input: { readonly roomId: string; readonly reason?: string };
     output: Room;
+  };
+  deleteRoom: {
+    input: { readonly roomId: string; readonly reason?: string };
+    output: { readonly ok: true; readonly roomId: string; readonly tombstone: RoomTombstone };
+  };
+  leaveRoom: {
+    input: { readonly roomId: string };
+    output: { readonly ok: true; readonly roomId: string; readonly tombstone: RoomTombstone };
   };
   stopAgentTurn: {
     input: { readonly roomId: string; readonly agentMemberId?: string };
@@ -478,6 +518,17 @@ export interface TailAgentRpcMap {
     input: Partial<NodeAgentSettings>;
     output: NodeAgentSettings;
   };
+  setHomeWorkspace: {
+    input: { readonly path?: string; readonly resetDefault?: boolean };
+    output: HomeWorkspaceStatus;
+  };
+  updateHomeWorkspacePolicy: {
+    input: {
+      readonly autoApproveBoundWorkspaceFiles?: boolean;
+      readonly syncHomeWorkspaceToDshSidebar?: boolean;
+    };
+    output: HomeWorkspaceStatus;
+  };
   fleetSnapshot: {
     input: Record<string, never>;
     output: FleetSnapshot;
@@ -560,6 +611,29 @@ export interface TailAgentRpcMap {
   roomForkToLocal: {
     input: { readonly roomId: string };
     output: ForkRoomToLocalResult;
+  };
+  listEphemeralBoards: {
+    input: { readonly activeOnly?: boolean };
+    output: readonly Room[];
+  };
+  inspectEphemeralBoard: {
+    input: { readonly roomId: string; readonly sinceSeq?: number; readonly limit?: number };
+    output: ReadBoardMessagesResult;
+  };
+  forceCloseEphemeralBoard: {
+    input: { readonly roomId: string; readonly summary?: string; readonly postToPrimary?: boolean };
+    output: { readonly ok: true; readonly roomId: string; readonly board: Room; readonly summary: string; readonly closedAt: number };
+  };
+  listLocalTaskPool: {
+    input: { readonly includeClosed?: boolean };
+    output: {
+      readonly entries: readonly LocalTaskPoolEntry[];
+      readonly remoteProjections: readonly TaskPoolProjection[];
+    };
+  };
+  inspectTaskPoolEntry: {
+    input: { readonly taskId: string };
+    output: TaskInspectResult;
   };
 }
 

@@ -23,9 +23,11 @@ import {
   isTaskPlanStepStatus,
   isWorkspaceId,
   normalizeMimeType,
+  parseByteRangeHeader,
   parseRoomAttachments,
   sanitizeAttachmentFilename,
   TailAgentError,
+  type HomeWorkspaceStatus,
   type NodeAgentSettings,
   type PeerId,
   type RoomId,
@@ -46,6 +48,11 @@ import {
 export interface RoomContextController {
   resetRoomContext(roomId: RoomId): Promise<RoomWakeEpochRecord>;
   forkRoomToLocal(roomId: RoomId): Promise<ForkRoomToLocalResult>;
+  setHomeWorkspace?(input: { readonly path?: string; readonly resetDefault?: boolean }): Promise<HomeWorkspaceStatus>;
+  updateHomeWorkspacePolicy?(input: {
+    readonly autoApproveBoundWorkspaceFiles?: boolean;
+    readonly syncHomeWorkspaceToDshSidebar?: boolean;
+  }): Promise<HomeWorkspaceStatus>;
 }
 
 function jsonEnvelope<T>(status: number, body: TailAgentRpcEnvelope<T>): Response {
@@ -323,6 +330,21 @@ async function dispatchRpc(
       }
       const reason = typeof input.reason === 'string' && input.reason.trim() ? input.reason.trim() : 'owner-closed';
       return node.closeRoom(input.roomId, reason);
+    }
+
+    case 'deleteRoom': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      const reason = typeof input.reason === 'string' && input.reason.trim() ? input.reason.trim() : 'owner-deleted';
+      return node.deleteRoom(input.roomId, reason);
+    }
+
+    case 'leaveRoom': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      return node.leaveRoom(input.roomId);
     }
 
     case 'stopAgentTurn': {
@@ -659,6 +681,54 @@ async function dispatchRpc(
       return node.updateNodeSettings(patch);
     }
 
+    case 'setHomeWorkspace': {
+      if (input.resetDefault === true) {
+        if (roomContext?.setHomeWorkspace) {
+          return roomContext.setHomeWorkspace({ resetDefault: true });
+        }
+        return node.resetHomeWorkspace();
+      }
+      if (typeof input.path !== 'string' || !input.path.trim()) {
+        throw new TailAgentError('INVALID_HOME_WORKSPACE_PATH', 'A valid absolute directory path is required', 400);
+      }
+      if (roomContext?.setHomeWorkspace) {
+        return roomContext.setHomeWorkspace({ path: input.path });
+      }
+      return node.setHomeWorkspace(input.path);
+    }
+
+    case 'updateHomeWorkspacePolicy': {
+      const hasAutoApprove = input.autoApproveBoundWorkspaceFiles !== undefined;
+      const hasSyncSidebar = input.syncHomeWorkspaceToDshSidebar !== undefined;
+      if (!hasAutoApprove && !hasSyncSidebar) {
+        throw new TailAgentError(
+          'INVALID_REQUEST',
+          'Provide autoApproveBoundWorkspaceFiles and/or syncHomeWorkspaceToDshSidebar',
+          400,
+        );
+      }
+      if (hasAutoApprove && typeof input.autoApproveBoundWorkspaceFiles !== 'boolean') {
+        throw new TailAgentError('INVALID_REQUEST', 'autoApproveBoundWorkspaceFiles must be a boolean', 400);
+      }
+      if (hasSyncSidebar && typeof input.syncHomeWorkspaceToDshSidebar !== 'boolean') {
+        throw new TailAgentError('INVALID_REQUEST', 'syncHomeWorkspaceToDshSidebar must be a boolean', 400);
+      }
+      const policyInput = {
+        ...(hasAutoApprove ? { autoApproveBoundWorkspaceFiles: input.autoApproveBoundWorkspaceFiles as boolean } : {}),
+        ...(hasSyncSidebar ? { syncHomeWorkspaceToDshSidebar: input.syncHomeWorkspaceToDshSidebar as boolean } : {}),
+      };
+      if (roomContext?.updateHomeWorkspacePolicy) {
+        return roomContext.updateHomeWorkspacePolicy(policyInput);
+      }
+      if (policyInput.autoApproveBoundWorkspaceFiles !== undefined) {
+        node.setAutoApproveBoundWorkspaceFiles(policyInput.autoApproveBoundWorkspaceFiles);
+      }
+      if (policyInput.syncHomeWorkspaceToDshSidebar !== undefined) {
+        node.setSyncHomeWorkspaceToDshSidebar(policyInput.syncHomeWorkspaceToDshSidebar);
+      }
+      return node.getHomeWorkspaceStatus();
+    }
+
     case 'fleetSnapshot':
       node.refreshRemoteFleetTelemetry();
       return node.getFleetSnapshot();
@@ -822,6 +892,52 @@ async function dispatchRpc(
       return roomContext.forkRoomToLocal(input.roomId);
     }
 
+    case 'listEphemeralBoards':
+      return node.listEphemeralBoards({
+        ...(input.activeOnly === true ? { activeOnly: true } : {}),
+      });
+
+    case 'inspectEphemeralBoard': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid board roomId: ${String(input.roomId)}`, 400);
+      }
+      return node.readBoardMessages({
+        roomId: input.roomId,
+        ...(typeof input.sinceSeq === 'number' ? { sinceSeq: input.sinceSeq } : {}),
+        ...(typeof input.limit === 'number' ? { limit: input.limit } : {}),
+      });
+    }
+
+    case 'forceCloseEphemeralBoard': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid board roomId: ${String(input.roomId)}`, 400);
+      }
+      const summary = typeof input.summary === 'string' && input.summary.trim()
+        ? input.summary.trim()
+        : 'Force-closed by user';
+      return node.closeEphemeralBoard({
+        roomId: input.roomId,
+        summary,
+        force: true,
+        ...(input.postToPrimary === true ? { postToPrimary: true } : {}),
+      });
+    }
+
+    case 'listLocalTaskPool':
+      return {
+        entries: node.listLocalTaskPool({
+          ...(input.includeClosed !== undefined ? { includeClosed: Boolean(input.includeClosed) } : { includeClosed: true }),
+        }),
+        remoteProjections: node.listRemoteTaskProjections(),
+      };
+
+    case 'inspectTaskPoolEntry': {
+      if (typeof input.taskId !== 'string' || !input.taskId.trim()) {
+        throw new TailAgentError('INVALID_TASK_ID', 'taskId is required', 400);
+      }
+      return node.taskInspect({ taskId: input.taskId.trim() });
+    }
+
     default:
       throw new TailAgentError('UNKNOWN_ACTION', `Unknown TailAgent RPC action: ${String(action)}`, 404);
   }
@@ -852,6 +968,8 @@ const VALID_ACTIONS = new Set<string>([
   'kickRoomGuest',
   'promoteGuestToPeer',
   'closeRoom',
+  'deleteRoom',
+  'leaveRoom',
   'stopAgentTurn',
   'decideAgentToolApproval',
   'playbookList',
@@ -877,6 +995,8 @@ const VALID_ACTIONS = new Set<string>([
   'task.planAddStep',
   'nodeSettingsGet',
   'nodeSettingsUpdate',
+  'setHomeWorkspace',
+  'updateHomeWorkspacePolicy',
   'fleetSnapshot',
   'taskDispatchRemote',
   'taskBlindReview',
@@ -893,6 +1013,11 @@ const VALID_ACTIONS = new Set<string>([
   'roomResetContext',
   'tailagent.room.forkToLocal',
   'roomForkToLocal',
+  'listEphemeralBoards',
+  'inspectEphemeralBoard',
+  'forceCloseEphemeralBoard',
+  'listLocalTaskPool',
+  'inspectTaskPoolEntry',
 ]);
 
 const MAX_RPC_BODY_BYTES = 512 * 1024;
@@ -1057,6 +1182,12 @@ export function mountTailAgentApiRoutes(
         };
         const headerWidth = parseDimHeader('x-tailagent-width');
         const headerHeight = parseDimHeader('x-tailagent-height');
+        const rawDuration = request.headers.get('x-tailagent-duration');
+        const parsedDuration = rawDuration ? Number(rawDuration) : NaN;
+        const headerDuration =
+          Number.isFinite(parsedDuration) && parsedDuration >= 0 && parsedDuration <= 604_800
+            ? parsedDuration
+            : undefined;
 
         let attachment;
         if (lowerCt.includes('multipart/form-data')) {
@@ -1085,6 +1216,7 @@ export function mountTailAgentApiRoutes(
             ...(fileEntry.type ? { mimeType: fileEntry.type } : {}),
             ...(headerWidth !== undefined ? { width: headerWidth } : {}),
             ...(headerHeight !== undefined ? { height: headerHeight } : {}),
+            ...(headerDuration !== undefined ? { durationSec: headerDuration } : {}),
           });
         } else {
           const rawFilename = request.headers.get('x-tailagent-filename') ?? 'file';
@@ -1104,6 +1236,7 @@ export function mountTailAgentApiRoutes(
             ...(contentType ? { mimeType: contentType } : {}),
             ...(headerWidth !== undefined ? { width: headerWidth } : {}),
             ...(headerHeight !== undefined ? { height: headerHeight } : {}),
+            ...(headerDuration !== undefined ? { durationSec: headerDuration } : {}),
           });
         }
 
@@ -1175,24 +1308,54 @@ export function mountTailAgentApiRoutes(
         if (found) {
           blobPath = await node.ensureAttachmentLocal(roomId, found.attachment);
           resolvedName = sanitizeAttachmentFilename(nameParam || found.attachment.name);
-          resolvedMime = normalizeMimeType(found.attachment.mimeType, resolvedName);
+          resolvedMime = node.sniffLocalBlobMime(sha256, resolvedName, found.attachment.mimeType).mimeType;
         } else if (node.hasLocalBlob(sha256)) {
           blobPath = node.getLocalBlobPath(sha256);
           resolvedName = sanitizeAttachmentFilename(nameParam || 'file');
-          resolvedMime = normalizeMimeType(undefined, resolvedName);
+          resolvedMime = node.sniffLocalBlobMime(sha256, resolvedName).mimeType;
         } else {
           throw new TailAgentError('BLOB_NOT_FOUND', 'Attachment not found in room', 404);
         }
 
         const st = statSync(blobPath);
+        const parsedRange = parseByteRangeHeader(request.headers.get('range'), st.size);
+
+        if (parsedRange.kind === 'invalid') {
+          return new Response(null, {
+            status: 416,
+            headers: {
+              'accept-ranges': 'bytes',
+              'content-range': `bytes */${st.size}`,
+              'x-content-type-options': 'nosniff',
+            },
+          });
+        }
+
         const headers = new Headers({
           'content-type': resolvedMime,
-          'content-length': String(st.size),
+          'accept-ranges': 'bytes',
           'cache-control': 'private, max-age=31536000, immutable',
           'x-content-type-options': 'nosniff',
           'content-disposition': contentDispositionFor(resolvedMime, resolvedName, forceDownload),
         });
 
+        if (parsedRange.kind === 'valid') {
+          const { start, end } = parsedRange;
+          const chunkLen = end - start + 1;
+          headers.set('content-range', `bytes ${start}-${end}/${st.size}`);
+          headers.set('content-length', String(chunkLen));
+          if (request.method === 'HEAD') {
+            return new Response(null, { status: 206, headers });
+          }
+          const readStream = createReadStream(blobPath, { start, end });
+          const onAbort = () => readStream.destroy();
+          request.signal.addEventListener('abort', onAbort, { once: true });
+          readStream.once('close', () => request.signal.removeEventListener('abort', onAbort));
+          const body = Readable.toWeb(readStream) as unknown as ReadableStream<Uint8Array>;
+          return new Response(body, { status: 206, headers });
+        }
+
+        headers.set('content-length', String(st.size));
         if (request.method === 'HEAD') {
           return new Response(null, { status: 200, headers });
         }

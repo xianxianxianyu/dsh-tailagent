@@ -4,6 +4,7 @@ import {
   IconBranchOutlineRegular,
   IconCloseOutlineRegular,
   IconRefreshOutlineRegular,
+  IconTrashOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import {
   DEFAULT_WAKE_EPOCH_TOKEN_BUDGET,
@@ -21,13 +22,25 @@ interface LocalContextPopoverProps {
   readonly anchorRef: { readonly current: HTMLElement | null };
   readonly canCycleGuestPolicy?: boolean;
   readonly guestPolicyLabel?: string;
-  readonly canCloseRoom?: boolean;
+  readonly canManageRoom?: boolean;
+  readonly ephemeralBoards?: readonly Room[];
   readonly t: (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
   readonly onClose: () => void;
   readonly onResetContext: (roomId: string) => Promise<void>;
   readonly onForkToLocal: (roomId: string) => Promise<void>;
   readonly onCycleGuestPolicy?: () => void;
-  readonly onOpenCloseRoom?: () => void;
+  readonly onOpenRemoveRoom?: () => void;
+  readonly onInspectBoard?: (boardId: string) => void;
+}
+
+function LeaveGlyph() {
+  return (
+    <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+      <polyline points="16 17 21 12 16 7" />
+      <line x1="21" y1="12" x2="9" y2="12" />
+    </svg>
+  );
 }
 
 function formatCompactTokens(tokens: number): string {
@@ -51,6 +64,8 @@ function rotationReasonLabel(
       return t('context.reason.token_budget');
     case 'lock_conflict_heal':
       return t('context.reason.lock_conflict_heal');
+    case 'home_workspace_changed':
+      return t('context.reason.home_workspace_changed');
     default:
       return reason;
   }
@@ -63,13 +78,15 @@ export function LocalContextPopover({
   anchorRef,
   canCycleGuestPolicy = false,
   guestPolicyLabel,
-  canCloseRoom = false,
+  canManageRoom = false,
+  ephemeralBoards = [],
   t,
   onClose,
   onResetContext,
   onForkToLocal,
   onCycleGuestPolicy,
-  onOpenCloseRoom,
+  onOpenRemoveRoom,
+  onInspectBoard,
 }: LocalContextPopoverProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const [busyAction, setBusyAction] = useState<'reset' | 'fork' | null>(null);
@@ -164,6 +181,11 @@ export function LocalContextPopover({
           <span className="ta-context-isolation-dot" aria-hidden="true" />
           <span className="ta-context-isolation-text">{t('context.isolationStatus')}</span>
         </div>
+        {Boolean(context?.frozenMemoryMd) && (
+          <div className="ta-context-frozen-row" data-testid="ta-context-frozen-memory">
+            {formatTemplate(t('context.frozenMemory'), { epoch })}
+          </div>
+        )}
 
         <div className="ta-context-meter-block">
           <div className="ta-context-meter-head">
@@ -211,7 +233,34 @@ export function LocalContextPopover({
 
         <p className="ta-context-hint">{t('context.hint')}</p>
 
-        {(canCycleGuestPolicy || canCloseRoom) && (
+        {ephemeralBoards.length > 0 && onInspectBoard && (
+          <div className="ta-context-boards-block" data-testid="ta-context-boards-list">
+            <div className="ta-context-boards-title">
+              {formatTemplate(t('swarm.backgroundBoardsCount'), { count: ephemeralBoards.length })}
+            </div>
+            <div className="ta-context-boards-items">
+              {ephemeralBoards.slice(0, 5).map((board) => (
+                <button
+                  key={board.roomId}
+                  type="button"
+                  className="ta-context-op-row"
+                  data-testid={`ta-context-board-${board.roomId}`}
+                  onClick={() => {
+                    onClose();
+                    onInspectBoard(board.roomId);
+                  }}
+                >
+                  <span className="ta-context-board-topic">{board.name}</span>
+                  <span className="ta-context-op-value">
+                    {board.boardState ?? (board.closedAt ? 'archived' : 'open')}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {(canCycleGuestPolicy || (onOpenRemoveRoom && room.roomKind !== 'primary')) && (
           <div className="ta-context-room-ops">
             {canCycleGuestPolicy && onCycleGuestPolicy && guestPolicyLabel && (
               <button
@@ -224,17 +273,20 @@ export function LocalContextPopover({
                 <span className="ta-context-op-value">{guestPolicyLabel}</span>
               </button>
             )}
-            {canCloseRoom && onOpenCloseRoom && (
+            {onOpenRemoveRoom && room.roomKind !== 'primary' && (
               <button
                 type="button"
                 className="ta-context-op-row ta-danger"
-                data-testid="ta-close-room-btn"
+                data-testid={canManageRoom ? 'ta-delete-room-btn' : 'ta-leave-room-btn'}
                 onClick={() => {
                   onClose();
-                  onOpenCloseRoom();
+                  onOpenRemoveRoom();
                 }}
               >
-                <span>{t('room.closeRoom')}</span>
+                <span className="ta-context-op-row-label">
+                  {canManageRoom ? <IconTrashOutlineRegular size={13} /> : <LeaveGlyph />}
+                  <span>{t(canManageRoom ? 'room.deleteRoom' : 'room.leaveRoom')}</span>
+                </span>
               </button>
             )}
           </div>

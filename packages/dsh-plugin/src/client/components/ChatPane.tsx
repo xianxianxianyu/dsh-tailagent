@@ -31,6 +31,7 @@ import {
   type PlaybookListResult,
   type Room,
   type RoomAttachment,
+  type RoomAttachmentKind,
   type RoomInviteRecord,
   type RoomKnockRecord,
   type RoomMember,
@@ -50,16 +51,21 @@ import { buildAttachmentBlobUrl, uploadAttachment } from '../transport.ts';
 import {
   avatarBackground,
   avatarInitials,
+  canManageRoomInClient,
+  classifyClientAttachmentKind,
   formatBytes,
   formatDurationMMSS,
   formatGutterTime,
+  formatMediaDuration,
   formatShortTime,
   formatSixDigitSpaced,
   formatTemplate,
+  isPreviewableAudioMime,
   isPreviewableImageMime,
+  isPreviewableVideoMime,
   memberDisplayName,
   peerBadgeInfo,
-  readImageFileDimensions,
+  probeMediaFile,
   resolveHumanDevicesInfo,
   resolveMessageMember,
   shouldGroupMessage,
@@ -73,6 +79,7 @@ interface ChatPaneProps {
   readonly snapshot: TailAgentStateSnapshot | null;
   readonly room: Room | null;
   readonly roomContext: RoomWakeEpochRecord | null;
+  readonly ephemeralBoards?: readonly Room[];
   readonly messages: readonly RoomMessage[];
   readonly workingAgents: readonly AgentStatusEvent[];
   readonly loadingMessages: boolean;
@@ -94,7 +101,8 @@ interface ChatPaneProps {
     readonly goalText: string;
   }) => Promise<void>;
   readonly onOpenCreateRoom: () => void;
-  readonly onOpenCloseRoom: () => void;
+  readonly onOpenRemoveRoom: (room: Room) => void;
+  readonly onInspectBoard?: (boardId: string) => void;
   readonly onChangeGuestPolicy: (roomId: string, policy: GuestAgentPolicy) => Promise<void>;
   readonly onRevokeInvite: (inviteId: string) => Promise<void>;
   readonly onApproveKnock: (knockId: string) => Promise<void>;
@@ -121,8 +129,10 @@ interface PendingAttachment {
   readonly file: File;
   readonly name: string;
   readonly mimeType: string;
+  readonly kind: RoomAttachmentKind;
   readonly sizeBytes: number;
   readonly previewUrl: string | null;
+  readonly durationSec?: number;
   readonly status: 'uploading' | 'ready' | 'error';
   readonly attachment?: RoomAttachment;
   readonly error?: string;
@@ -137,6 +147,25 @@ function FileGlyph() {
   );
 }
 
+function VideoGlyph() {
+  return (
+    <svg width={15} height={15} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="2" y="5" width="14" height="14" rx="2" />
+      <polygon points="16 10 22 7 22 17 16 14 16 10" />
+    </svg>
+  );
+}
+
+function AudioGlyph() {
+  return (
+    <svg width={15} height={15} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M9 18V5l12-2v13" />
+      <circle cx="6" cy="18" r="3" />
+      <circle cx="18" cy="16" r="3" />
+    </svg>
+  );
+}
+
 function DownloadGlyph() {
   return (
     <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -144,6 +173,151 @@ function DownloadGlyph() {
       <polyline points="7 10 12 15 17 10" />
       <line x1="12" y1="15" x2="12" y2="3" />
     </svg>
+  );
+}
+
+function FileAttachmentFallbackCard({
+  att,
+  dlUrl,
+  downloadLabel,
+}: {
+  readonly att: RoomAttachment;
+  readonly dlUrl: string;
+  readonly downloadLabel: string;
+}) {
+  const metaParts = [formatBytes(att.sizeBytes)];
+  if (att.durationSec !== undefined && att.durationSec > 0) {
+    metaParts.unshift(formatMediaDuration(att.durationSec));
+  }
+  return (
+    <div
+      className="ta-att-file-card"
+      data-testid={`ta-att-file-${att.sha256.slice(0, 8)}`}
+    >
+      <span className="ta-att-file-icon" aria-hidden="true">
+        {att.kind === 'video' ? <VideoGlyph /> : att.kind === 'audio' ? <AudioGlyph /> : <FileGlyph />}
+      </span>
+      <div className="ta-att-file-info">
+        <span className="ta-att-file-name" title={att.name}>{att.name}</span>
+        <span className="ta-att-file-meta">{metaParts.join(' · ')}</span>
+      </div>
+      <a
+        className="ta-att-download-link"
+        href={dlUrl}
+        download={att.name}
+        data-testid={`ta-att-dl-${att.sha256.slice(0, 8)}`}
+      >
+        <DownloadGlyph />
+        <span>{downloadLabel}</span>
+      </a>
+    </div>
+  );
+}
+
+function VideoAttachmentCard({
+  att,
+  mediaUrl,
+  dlUrl,
+  downloadLabel,
+}: {
+  readonly att: RoomAttachment;
+  readonly mediaUrl: string;
+  readonly dlUrl: string;
+  readonly downloadLabel: string;
+}) {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return <FileAttachmentFallbackCard att={att} dlUrl={dlUrl} downloadLabel={downloadLabel} />;
+  }
+  const aspectStyle =
+    att.width && att.height ? { aspectRatio: `${att.width} / ${att.height}` } : undefined;
+  const metaParts: string[] = [];
+  if (att.durationSec !== undefined && att.durationSec > 0) {
+    metaParts.push(formatMediaDuration(att.durationSec));
+  }
+  metaParts.push(formatBytes(att.sizeBytes));
+  return (
+    <div
+      className="ta-att-video-card"
+      data-testid={`ta-att-video-${att.sha256.slice(0, 8)}`}
+    >
+      <video
+        className="ta-att-video-player"
+        src={mediaUrl}
+        controls
+        playsInline
+        preload="metadata"
+        style={aspectStyle}
+        onError={() => setFailed(true)}
+      />
+      <div className="ta-att-media-footer">
+        <span className="ta-att-file-name" title={att.name}>{att.name}</span>
+        <span className="ta-att-file-meta">{metaParts.join(' · ')}</span>
+        <a
+          className="ta-att-download-link"
+          href={dlUrl}
+          download={att.name}
+          data-testid={`ta-att-dl-${att.sha256.slice(0, 8)}`}
+        >
+          <DownloadGlyph />
+          <span>{downloadLabel}</span>
+        </a>
+      </div>
+    </div>
+  );
+}
+
+function AudioAttachmentCard({
+  att,
+  mediaUrl,
+  dlUrl,
+  downloadLabel,
+}: {
+  readonly att: RoomAttachment;
+  readonly mediaUrl: string;
+  readonly dlUrl: string;
+  readonly downloadLabel: string;
+}) {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return <FileAttachmentFallbackCard att={att} dlUrl={dlUrl} downloadLabel={downloadLabel} />;
+  }
+  const metaParts: string[] = [];
+  if (att.durationSec !== undefined && att.durationSec > 0) {
+    metaParts.push(formatMediaDuration(att.durationSec));
+  }
+  metaParts.push(formatBytes(att.sizeBytes));
+  return (
+    <div
+      className="ta-att-audio-card"
+      data-testid={`ta-att-audio-${att.sha256.slice(0, 8)}`}
+    >
+      <div className="ta-att-audio-head">
+        <span className="ta-att-file-icon" aria-hidden="true">
+          <AudioGlyph />
+        </span>
+        <div className="ta-att-file-info">
+          <span className="ta-att-file-name" title={att.name}>{att.name}</span>
+          <span className="ta-att-file-meta">{metaParts.join(' · ')}</span>
+        </div>
+        <a
+          className="ta-att-download-link"
+          href={dlUrl}
+          download={att.name}
+          data-testid={`ta-att-dl-${att.sha256.slice(0, 8)}`}
+        >
+          <DownloadGlyph />
+          <span>{downloadLabel}</span>
+        </a>
+      </div>
+      <audio
+        className="ta-att-audio-player"
+        src={mediaUrl}
+        controls
+        preload="metadata"
+        onError={() => setFailed(true)}
+      />
+    </div>
   );
 }
 
@@ -182,6 +356,7 @@ export function ChatPane({
   snapshot,
   room,
   roomContext,
+  ephemeralBoards = [],
   messages,
   workingAgents,
   loadingMessages,
@@ -197,7 +372,8 @@ export function ChatPane({
   onRecordPlaybookUsage,
   onDraftTaskFromSlash,
   onOpenCreateRoom,
-  onOpenCloseRoom,
+  onOpenRemoveRoom,
+  onInspectBoard,
   onChangeGuestPolicy,
   onRevokeInvite,
   onApproveKnock,
@@ -237,6 +413,7 @@ export function ChatPane({
   const objectUrlsRef = useRef<Set<string>>(new Set());
   const stickBottomRef = useRef(true);
   const lastRoomIdRef = useRef<string | null>(null);
+  const composingRef = useRef(false);
 
   useEffect(() => {
     const urls = objectUrlsRef.current;
@@ -260,6 +437,58 @@ export function ChatPane({
 
   const isClosed = Boolean(room && room.closedAt !== null);
 
+  const uploadPendingEntry = useCallback((localId: string, normalizedFile: File, initialKind: RoomAttachmentKind) => {
+    void (async () => {
+      try {
+        const probed = await probeMediaFile(normalizedFile);
+        if (probed?.posterDataUrl || probed?.durationSec !== undefined) {
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.id === localId
+                ? {
+                    ...item,
+                    ...(probed.posterDataUrl && !item.previewUrl ? { previewUrl: probed.posterDataUrl } : {}),
+                    ...(probed.durationSec !== undefined ? { durationSec: probed.durationSec } : {}),
+                  }
+                : item,
+            ),
+          );
+        }
+        const uploaded = await uploadAttachment(normalizedFile, {
+          ...(probed?.width !== undefined ? { width: probed.width } : {}),
+          ...(probed?.height !== undefined ? { height: probed.height } : {}),
+          ...(probed?.durationSec !== undefined ? { durationSec: probed.durationSec } : {}),
+        });
+        setPendingAttachments((prev) =>
+          prev.map((item) =>
+            item.id === localId
+              ? {
+                  ...item,
+                  status: 'ready',
+                  attachment: uploaded,
+                  mimeType: uploaded.mimeType,
+                  kind: uploaded.kind ?? initialKind,
+                  sizeBytes: uploaded.sizeBytes,
+                  ...(uploaded.durationSec !== undefined
+                    ? { durationSec: uploaded.durationSec }
+                    : probed?.durationSec !== undefined
+                      ? { durationSec: probed.durationSec }
+                      : {}),
+                }
+              : item,
+          ),
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : t('composer.uploadFailed');
+        setPendingAttachments((prev) =>
+          prev.map((item) =>
+            item.id === localId ? { ...item, status: 'error', error: message } : item,
+          ),
+        );
+      }
+    })();
+  }, [t]);
+
   const queueFilesForUpload = useCallback((fileList: readonly File[]) => {
     if (!room || isClosed || fileList.length === 0) return;
     for (const rawFile of fileList) {
@@ -271,7 +500,11 @@ export function ChatPane({
       const normalizedFile = fileName === rawFile.name
         ? rawFile
         : new File([rawFile], fileName, { type: rawFile.type || 'application/octet-stream' });
-      const previewUrl = isPreviewableImageMime(normalizedFile.type) ? URL.createObjectURL(normalizedFile) : null;
+      const kind = classifyClientAttachmentKind(normalizedFile.type, fileName);
+      const previewUrl =
+        kind === 'image' && (isPreviewableImageMime(normalizedFile.type) || /\.(?:png|jpe?g|webp|gif)$/i.test(fileName))
+          ? URL.createObjectURL(normalizedFile)
+          : null;
       if (previewUrl) objectUrlsRef.current.add(previewUrl);
 
       const entry: PendingAttachment = {
@@ -279,39 +512,33 @@ export function ChatPane({
         file: normalizedFile,
         name: fileName,
         mimeType: normalizedFile.type || 'application/octet-stream',
+        kind,
         sizeBytes: normalizedFile.size,
         previewUrl,
         status: 'uploading',
       };
       setPendingAttachments((prev) => [...prev, entry]);
-
-      void (async () => {
-        try {
-          const dims = await readImageFileDimensions(normalizedFile);
-          const uploaded = await uploadAttachment(normalizedFile, dims);
-          setPendingAttachments((prev) =>
-            prev.map((item) =>
-              item.id === localId
-                ? { ...item, status: 'ready', attachment: uploaded, mimeType: uploaded.mimeType, sizeBytes: uploaded.sizeBytes }
-                : item,
-            ),
-          );
-        } catch (err) {
-          const message = err instanceof Error ? err.message : t('composer.uploadFailed');
-          setPendingAttachments((prev) =>
-            prev.map((item) =>
-              item.id === localId ? { ...item, status: 'error', error: message } : item,
-            ),
-          );
-        }
-      })();
+      uploadPendingEntry(localId, normalizedFile, kind);
     }
-  }, [room, isClosed, t]);
+  }, [room, isClosed, uploadPendingEntry]);
+
+  const retryPendingAttachment = useCallback((id: string) => {
+    const target = pendingAttachments.find((item) => item.id === id);
+    if (!target || target.status !== 'error') return;
+    setPendingAttachments((prev) =>
+      prev.map((item) => {
+        if (item.id !== id) return item;
+        const { error: _clearedError, ...rest } = item;
+        return { ...rest, status: 'uploading' };
+      }),
+    );
+    uploadPendingEntry(target.id, target.file, target.kind);
+  }, [pendingAttachments, uploadPendingEntry]);
 
   const removePendingAttachment = useCallback((id: string) => {
     setPendingAttachments((prev) => {
       const target = prev.find((item) => item.id === id);
-      if (target?.previewUrl) {
+      if (target?.previewUrl && target.previewUrl.startsWith('blob:')) {
         URL.revokeObjectURL(target.previewUrl);
         objectUrlsRef.current.delete(target.previewUrl);
       }
@@ -321,19 +548,28 @@ export function ChatPane({
 
   const handlePaste = useCallback((e: ClipboardEvent<HTMLTextAreaElement>) => {
     if (!room || isClosed) return;
-    const files: File[] = [];
+    const extracted: File[] = [];
+    const seenKeys = new Set<string>();
+    const addUnique = (f: File | null) => {
+      if (!f) return;
+      const key = `${f.name}|${f.size}|${f.type}|${f.lastModified}`;
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      extracted.push(f);
+    };
     for (const item of Array.from(e.clipboardData?.items ?? [])) {
       if (item.kind === 'file') {
-        const f = item.getAsFile();
-        if (f) files.push(f);
+        addUnique(item.getAsFile());
       }
     }
-    if (files.length === 0 && e.clipboardData?.files?.length) {
-      files.push(...Array.from(e.clipboardData.files));
+    if (extracted.length === 0 && e.clipboardData?.files?.length) {
+      for (const f of Array.from(e.clipboardData.files)) {
+        addUnique(f);
+      }
     }
-    if (files.length > 0) {
+    if (extracted.length > 0) {
       e.preventDefault();
-      queueFilesForUpload(files);
+      queueFilesForUpload(extracted);
     }
   }, [room, isClosed, queueFilesForUpload]);
 
@@ -430,12 +666,14 @@ export function ChatPane({
     setShowJumpLatest(false);
   }, []);
 
-  // Auto-resize composer textarea cleanly.
+  // Auto-resize composer textarea cleanly with deterministic single-line H=32px.
   useEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
-    ta.style.height = 'auto';
-    ta.style.height = `${Math.min(160, Math.max(24, ta.scrollHeight))}px`;
+    ta.style.height = '32px';
+    if (draft.length > 0 && ta.scrollHeight > 34) {
+      ta.style.height = `${Math.min(160, ta.scrollHeight)}px`;
+    }
   }, [draft]);
 
   const insertMentionToken = useCallback((handle: string) => {
@@ -575,6 +813,7 @@ export function ChatPane({
   const currentHop = latestMessage?.senderKind === 'agent' ? latestMessage.hop : 0;
   const maxHops = room?.maxHops ?? 6;
   const isOwner = Boolean(room && snapshot && room.ownerPeerId === snapshot.self.peerId);
+  const canManage = Boolean(room && canManageRoomInClient(room, snapshot));
   const isSelfGuestInRoom = Boolean(
     room && snapshot && room.members.some((m) => m.peerId === snapshot.self.peerId && m.isGuest),
   );
@@ -668,7 +907,7 @@ export function ChatPane({
   }, [room, sending, hasUploadingAttachment, draft, readyAttachments, pendingAttachments, onResetContext, onSendMessage]);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (composingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
 
     if (mentionOptions.flat.length > 0) {
       if (e.key === 'ArrowDown') {
@@ -771,7 +1010,7 @@ export function ChatPane({
         <div className="ta-room-header-inner">
           <div className="ta-header-left">
             <div className="ta-header-title">
-              <span className="ta-hash">#</span>
+              {room.roomKind !== 'primary' && <span className="ta-hash">#</span>}
               <span>{room.name}</span>
             </div>
             <div className="ta-members-popover-anchor" ref={contextAnchorRef}>
@@ -795,13 +1034,15 @@ export function ChatPane({
                 anchorRef={contextAnchorRef}
                 canCycleGuestPolicy={canCyclePolicy}
                 guestPolicyLabel={policyLabel(room.guestAgentPolicy)}
-                canCloseRoom={isOwner && !isClosed}
+                canManageRoom={canManage}
+                ephemeralBoards={ephemeralBoards}
                 t={t}
                 onClose={() => setContextOpen(false)}
                 onResetContext={onResetContext}
                 onForkToLocal={onForkToLocal}
                 onCycleGuestPolicy={cyclePolicy}
-                onOpenCloseRoom={onOpenCloseRoom}
+                onOpenRemoveRoom={() => onOpenRemoveRoom(room)}
+                {...(onInspectBoard ? { onInspectBoard } : {})}
               />
             </div>
             {showCircuitBrokenPill && (
@@ -1021,13 +1262,20 @@ export function ChatPane({
                       {msgAttachments.length > 0 && (
                         <div className="ta-msg-attachments" data-testid={`ta-msg-attachments-${msg.seq}`}>
                           {msgAttachments.map((att) => {
-                            const isImg = isPreviewableImageMime(att.mimeType);
-                            if (isImg) {
-                              const imgUrl = buildAttachmentBlobUrl({
-                                roomId: room.roomId,
-                                sha256: att.sha256,
-                                name: att.name,
-                              });
+                            const attKind = classifyClientAttachmentKind(att.mimeType, att.name, att.kind);
+                            const mediaUrl = buildAttachmentBlobUrl({
+                              roomId: room.roomId,
+                              sha256: att.sha256,
+                              name: att.name,
+                            });
+                            const dlUrl = buildAttachmentBlobUrl({
+                              roomId: room.roomId,
+                              sha256: att.sha256,
+                              name: att.name,
+                              download: true,
+                            });
+
+                            if (attKind === 'image' && isPreviewableImageMime(att.mimeType)) {
                               const aspectStyle =
                                 att.width && att.height
                                   ? { aspectRatio: `${att.width} / ${att.height}` }
@@ -1038,10 +1286,10 @@ export function ChatPane({
                                   type="button"
                                   className="ta-att-image-btn"
                                   data-testid={`ta-att-image-${att.sha256.slice(0, 8)}`}
-                                  onClick={() => setLightbox({ attachment: att, url: imgUrl })}
+                                  onClick={() => setLightbox({ attachment: att, url: mediaUrl })}
                                 >
                                   <img
-                                    src={imgUrl}
+                                    src={mediaUrl}
                                     alt={formatTemplate(t('msg.imagePreviewAlt'), { name: att.name })}
                                     className="ta-att-image-thumb"
                                     loading="lazy"
@@ -1052,35 +1300,38 @@ export function ChatPane({
                                 </button>
                               );
                             }
-                            const dlUrl = buildAttachmentBlobUrl({
-                              roomId: room.roomId,
-                              sha256: att.sha256,
-                              name: att.name,
-                              download: true,
-                            });
+
+                            if (attKind === 'video' && isPreviewableVideoMime(att.mimeType)) {
+                              return (
+                                <VideoAttachmentCard
+                                  key={att.attachmentId}
+                                  att={att}
+                                  mediaUrl={mediaUrl}
+                                  dlUrl={dlUrl}
+                                  downloadLabel={t('msg.downloadFile')}
+                                />
+                              );
+                            }
+
+                            if (attKind === 'audio' && isPreviewableAudioMime(att.mimeType)) {
+                              return (
+                                <AudioAttachmentCard
+                                  key={att.attachmentId}
+                                  att={att}
+                                  mediaUrl={mediaUrl}
+                                  dlUrl={dlUrl}
+                                  downloadLabel={t('msg.downloadFile')}
+                                />
+                              );
+                            }
+
                             return (
-                              <div
+                              <FileAttachmentFallbackCard
                                 key={att.attachmentId}
-                                className="ta-att-file-card"
-                                data-testid={`ta-att-file-${att.sha256.slice(0, 8)}`}
-                              >
-                                <span className="ta-att-file-icon" aria-hidden="true">
-                                  <FileGlyph />
-                                </span>
-                                <div className="ta-att-file-info">
-                                  <span className="ta-att-file-name" title={att.name}>{att.name}</span>
-                                  <span className="ta-att-file-meta">{formatBytes(att.sizeBytes)}</span>
-                                </div>
-                                <a
-                                  className="ta-att-download-link"
-                                  href={dlUrl}
-                                  download={att.name}
-                                  data-testid={`ta-att-dl-${att.sha256.slice(0, 8)}`}
-                                >
-                                  <DownloadGlyph />
-                                  <span>{t('msg.downloadFile')}</span>
-                                </a>
-                              </div>
+                                att={att}
+                                dlUrl={dlUrl}
+                                downloadLabel={t('msg.downloadFile')}
+                              />
                             );
                           })}
                         </div>
@@ -1256,39 +1507,62 @@ export function ChatPane({
         <div className={`ta-composer-card${isDragOver ? ' ta-drag-over' : ''}`} ref={composerCardRef}>
           {pendingAttachments.length > 0 && (
             <div className="ta-pending-attachments" data-testid="ta-pending-attachments">
-              {pendingAttachments.map((item) => (
-                <div
-                  key={item.id}
-                  className={`ta-pending-chip${item.previewUrl ? ' ta-is-image' : ''}${item.status === 'error' ? ' ta-is-error' : ''}`}
-                  data-testid={`ta-pending-att-${item.id}`}
-                >
-                  {item.previewUrl ? (
-                    <img src={item.previewUrl} alt={item.name} className="ta-pending-thumb" />
-                  ) : (
-                    <span className="ta-pending-file-icon" aria-hidden="true">
-                      <FileGlyph />
-                    </span>
-                  )}
-                  <div className="ta-pending-meta">
-                    <span className="ta-pending-name" title={item.name}>{item.name}</span>
-                    <span className="ta-pending-sub">
-                      {item.status === 'uploading'
-                        ? t('composer.uploading')
-                        : item.status === 'error'
-                          ? (item.error ?? t('composer.uploadFailed'))
-                          : formatBytes(item.sizeBytes)}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="ta-pending-remove"
-                    aria-label={t('composer.removeAttachment')}
-                    onClick={() => removePendingAttachment(item.id)}
+              {pendingAttachments.map((item) => {
+                const subParts: string[] = [];
+                if (item.status === 'uploading') {
+                  subParts.push(t('composer.uploading'));
+                } else if (item.status === 'error') {
+                  subParts.push(item.error ?? t('composer.uploadFailed'));
+                } else {
+                  if (item.durationSec !== undefined && item.durationSec > 0) {
+                    subParts.push(formatMediaDuration(item.durationSec));
+                  }
+                  subParts.push(formatBytes(item.sizeBytes));
+                }
+                const hasVisualThumb = Boolean(item.previewUrl);
+                return (
+                  <div
+                    key={item.id}
+                    className={`ta-pending-chip${hasVisualThumb ? ' ta-is-image' : ''}${item.status === 'error' ? ' ta-is-error' : ''}`}
+                    data-testid={`ta-pending-att-${item.id}`}
+                    data-kind={item.kind}
                   >
-                    <IconCloseOutlineRegular size={11} />
-                  </button>
-                </div>
-              ))}
+                    {item.previewUrl ? (
+                      <div className="ta-pending-thumb-wrap">
+                        <img src={item.previewUrl} alt={item.name} className="ta-pending-thumb" />
+                        {item.kind === 'video' && item.durationSec !== undefined && item.durationSec > 0 && (
+                          <span className="ta-pending-duration-badge">{formatMediaDuration(item.durationSec)}</span>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="ta-pending-file-icon" aria-hidden="true">
+                        {item.kind === 'video' ? <VideoGlyph /> : item.kind === 'audio' ? <AudioGlyph /> : <FileGlyph />}
+                      </span>
+                    )}
+                    <div className="ta-pending-meta">
+                      <span className="ta-pending-name" title={item.name}>{item.name}</span>
+                      <span className="ta-pending-sub">{subParts.join(' · ')}</span>
+                    </div>
+                    {item.status === 'error' && (
+                      <button
+                        type="button"
+                        className="ta-pending-retry"
+                        onClick={() => retryPendingAttachment(item.id)}
+                      >
+                        {t('composer.retryUpload')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="ta-pending-remove"
+                      aria-label={t('composer.removeAttachment')}
+                      onClick={() => removePendingAttachment(item.id)}
+                    >
+                      <IconCloseOutlineRegular size={11} />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
           <div className="ta-composer-input-row">
@@ -1327,8 +1601,18 @@ export function ChatPane({
               disabled={isClosed}
               placeholder={isClosed
                 ? t('room.closedBanner')
-                : (isDragOver ? t('composer.dropHint') : formatTemplate(t('composer.placeholder'), { room: room.name }))}
+                : (isDragOver
+                    ? t('composer.dropHint')
+                    : (room.roomKind === 'primary'
+                        ? t('composer.primaryPlaceholder')
+                        : formatTemplate(t('composer.placeholder'), { room: room.name })))}
               onPaste={handlePaste}
+              onCompositionStart={() => {
+                composingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                composingRef.current = false;
+              }}
               onChange={(e) => {
                 setDraft(e.target.value);
                 setCursorPos(e.target.selectionStart ?? e.target.value.length);
@@ -1344,6 +1628,7 @@ export function ChatPane({
             <Button
               variant="primary"
               size="sm"
+              className="ta-composer-send-btn"
               data-testid="ta-send-btn"
               disabled={isClosed || sending || hasUploadingAttachment || (draft.trim().length === 0 && readyAttachments.length === 0)}
               onClick={() => void handleSubmit()}

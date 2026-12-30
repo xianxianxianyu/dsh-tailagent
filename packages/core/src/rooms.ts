@@ -7,6 +7,7 @@ import {
 import { parseRoomAttachments, type WsFrame, type WsPromotedHostPeer } from './protocol.ts';
 import { resolveMentionedAgents, type RoomRouter } from './router.ts';
 import type { TailAgentStorage } from './storage.ts';
+import { derivePrimaryPersonalRoomId, PRIMARY_PERSONAL_ROOM_NAME } from './swarm-boards.ts';
 import type { PeerTransport } from './transport.ts';
 import {
   deriveHumanAccountKey,
@@ -30,8 +31,11 @@ import {
   type AgentWakeApprovalRecord,
   type AgentWorkingStatus,
   type ApprovalId,
+  type BoardCallStackFrame,
+  type BoardState,
   type ChainId,
   type GuestAgentPolicy,
+  type KnockId,
   type Logger,
   type MemberId,
   type MessageId,
@@ -42,8 +46,10 @@ import {
   type RoomGrantRecord,
   type RoomId,
   type RoomInviteRecord,
+  type RoomKind,
   type RoomMember,
   type RoomMessage,
+  type RoomTombstone,
 } from './types.ts';
 
 export function makeAccountHumanMemberId(accountKey: string): MemberId {
@@ -167,6 +173,13 @@ function areMemberListsEqual(a: readonly RoomMember[], b: readonly RoomMember[])
 export interface RoomEventCallbacks {
   readonly onRoomUpdated: (room: Room) => void;
   readonly onRoomClosed?: (roomId: RoomId, reason: string) => void;
+  readonly onRoomDeleted?: (event: {
+    readonly roomId: RoomId;
+    readonly deletedByPeerId: PeerId;
+    readonly deletedAt: number;
+    readonly reason: string;
+    readonly rejectedKnockIds: readonly KnockId[];
+  }) => void;
   readonly onRoomMessage: (message: RoomMessage) => void;
   readonly onCircuitBreaker: (roomId: RoomId, chainId: ChainId, hop: number, maxHops: number) => void;
   readonly onAgentStatus?: (status: AgentStatusEvent) => void;
@@ -174,6 +187,7 @@ export interface RoomEventCallbacks {
   readonly onAgentApprovalResolved?: (approvalId: ApprovalId, roomId: RoomId, status: 'approved' | 'denied') => void;
   readonly onRoomGuestRevoked?: (roomId: RoomId, peerId: PeerId, reason: string) => void;
   readonly onGuestPromotedByHost?: (roomId: RoomId, hostPeer: WsPromotedHostPeer) => void;
+  readonly onBoardClosed?: (event: { readonly roomId: RoomId; readonly summary: string; readonly closedAt: number }) => void;
 }
 
 const STALE_AGENT_STATUS_MS = 60 * 60_000;
@@ -265,6 +279,24 @@ export class RoomEngine {
     if (localLogin && isTaggedTailscaleLogin(localLogin)) return false;
     if (localLogin && remoteLogin && localLogin !== remoteLogin) return false;
     return true;
+  }
+
+  canManageRoom(room: Room, actorPeerId: PeerId): boolean {
+    if (room.ownerPeerId === actorPeerId) return true;
+    return this.isSameAccountPeer(room.ownerPeerId) && this.isSameAccountPeer(actorPeerId);
+  }
+
+  private withManageFlag(room: Room): Room {
+    return {
+      ...room,
+      canManage: this.canManageRoom(room, this.identity.peerId),
+    };
+  }
+
+  private emitRoomUpdated(room: Room): Room {
+    const decorated = this.withManageFlag(room);
+    this.callbacks.onRoomUpdated(decorated);
+    return decorated;
   }
 
   listAgentStatuses(): AgentStatusEvent[] {
@@ -674,13 +706,13 @@ export class RoomEngine {
   }
 
   listRooms(): Room[] {
-    return this.storage.listRooms().map((raw) => this.normalizeRoom(raw, { persist: true }).room);
+    return this.storage.listRooms().map((raw) => this.withManageFlag(this.normalizeRoom(raw, { persist: true }).room));
   }
 
   getRoom(roomId: RoomId): Room | undefined {
     const raw = this.storage.getRoom(roomId);
     if (!raw) return undefined;
-    return this.normalizeRoom(raw, { persist: true }).room;
+    return this.withManageFlag(this.normalizeRoom(raw, { persist: true }).room);
   }
 
   getRoomMessages(roomId: RoomId, options?: { afterSeq?: number; limit?: number }): RoomMessage[] {
@@ -691,9 +723,18 @@ export class RoomEngine {
   }
 
   createRoom(input: {
+    readonly roomId?: RoomId;
     readonly name: string;
     readonly peerIds: readonly PeerId[];
     readonly maxHops?: number;
+    readonly roomKind?: RoomKind;
+    readonly initiatorPeerId?: PeerId | null;
+    readonly boardState?: BoardState;
+    readonly expiresAt?: number | null;
+    readonly parentTaskRef?: string | null;
+    readonly traceId?: string | null;
+    readonly callDepth?: number;
+    readonly callStack?: readonly BoardCallStackFrame[];
   }): Room {
     const trimmedName = input.name.trim();
     if (!trimmedName) {
@@ -796,7 +837,7 @@ export class RoomEngine {
       .filter((m): m is RoomMember => m !== undefined);
 
     const room: Room = this.storage.upsertRoom({
-      roomId: makeRoomId(),
+      roomId: input.roomId ?? makeRoomId(),
       name: trimmedName,
       ownerPeerId: this.identity.peerId,
       maxHops,
@@ -807,11 +848,83 @@ export class RoomEngine {
       createdAt: nowMs,
       updatedAt: nowMs,
       members: [...humanMembers, ...agentMembers],
+      roomKind: input.roomKind ?? 'legacy',
+      initiatorPeerId: input.initiatorPeerId ?? null,
+      boardState: input.boardState ?? 'open',
+      expiresAt: input.expiresAt ?? null,
+      parentTaskRef: input.parentTaskRef ?? null,
+      traceId: input.traceId ?? null,
+      callDepth: input.callDepth ?? 0,
+      callStack: input.callStack ?? [],
+      closeSummary: null,
     });
 
-    this.callbacks.onRoomUpdated(room);
+    const decorated = this.emitRoomUpdated(room);
     this.broadcastRoomSync(room);
-    return room;
+    return decorated;
+  }
+
+  ensurePrimaryPersonalRoom(): Room {
+    const localLogin = this.resolvePeerTailscaleLogin(this.identity.peerId);
+    const primaryRoomId = derivePrimaryPersonalRoomId(localLogin);
+    const sameAccountPeers = this.storage
+      .listPeers()
+      .filter((p) => this.isSameAccountPeer(p.peerId))
+      .map((p) => p.peerId);
+
+    const existing = this.storage.getRoom(primaryRoomId) ?? this.storage.getPrimaryRoom();
+    if (existing) {
+      if (existing.roomKind !== 'primary') {
+        const promoted = this.storage.upsertRoom({
+          ...existing,
+          roomKind: 'primary',
+          boardState: 'open',
+          closedAt: null,
+          updatedAt: this.now(),
+        });
+        return this.emitRoomUpdated(promoted);
+      }
+      // If we are the owner of the primary room, auto-add any newly matched same-account peers.
+      if (existing.ownerPeerId === this.identity.peerId) {
+        const presentAgentPeers = new Set(
+          existing.members.filter((m) => m.kind === 'agent').map((m) => m.peerId),
+        );
+        const missingSameAccount = sameAccountPeers.filter((pid) => !presentAgentPeers.has(pid));
+        if (missingSameAccount.length > 0) {
+          return this.invitePeersToRoom(existing.roomId, missingSameAccount);
+        }
+      }
+      return this.withManageFlag(existing);
+    }
+
+    return this.createRoom({
+      roomId: primaryRoomId,
+      name: PRIMARY_PERSONAL_ROOM_NAME,
+      peerIds: sameAccountPeers,
+      roomKind: 'primary',
+      boardState: 'open',
+    });
+  }
+
+  finalizeEphemeralBoardArchive(archivedRoom: Room, summary: string, closedAt: number): void {
+    this.router.interruptRoom(archivedRoom.roomId, 'board-archived');
+    this.clearRoomAgentStatuses(archivedRoom.roomId);
+    this.emitRoomUpdated(archivedRoom);
+    this.callbacks.onRoomClosed?.(archivedRoom.roomId, summary);
+    this.broadcastRoomSync(archivedRoom);
+    void closedAt;
+  }
+
+  broadcastBoardClosed(room: Room, summary: string, closedAt: number): void {
+    for (const peerId of this.uniqueRemoteTrustedPeerIds(room)) {
+      this.transport.sendFrame(peerId, {
+        type: 'board.closed',
+        roomId: room.roomId,
+        closedByPeerId: this.identity.peerId,
+        closedAt,
+        summary,
+      });
+    }
   }
 
   invitePeersToRoom(roomId: RoomId, peerIds: readonly PeerId[]): Room {
@@ -849,6 +962,17 @@ export class RoomEngine {
       }
       if (this.storage.findTombstone(peer.peerId, peer.tailscaleNodeId)) {
         throw new TailAgentError('PEER_DISMATCHED', `Peer is dismatched: ${peerId}`, 403);
+      }
+
+      const desiredAgentHandle = peer.agentHandle.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 28) || 'agent';
+      const collidingHumanIdx = nextMembers.findIndex(
+        (m) => m.kind === 'human' && m.handle.toLowerCase() === desiredAgentHandle,
+      );
+      if (collidingHumanIdx !== -1) {
+        const collidingHuman = nextMembers[collidingHumanIdx]!;
+        const movedHumanHandle = pickUniqueHumanHandle(collidingHuman.handle, usedHandles);
+        nextMembers[collidingHumanIdx] = { ...collidingHuman, handle: movedHumanHandle };
+        usedHandles.delete(desiredAgentHandle);
       }
 
       const agentHandle = pickUniqueHandle(peer.agentHandle, usedHandles);
@@ -1279,6 +1403,24 @@ export class RoomEngine {
       const messages = this.storage.getRoomMessages(room.roomId, { afterSeq: 0, limit: 1000 });
       this.transport.sendFrame(peerId, { type: 'room.sync', room, messages });
     }
+    if (this.isSameAccountPeer(peerId)) {
+      for (const tombstone of this.storage.listRoomTombstones()) {
+        if (tombstone.reason === 'member-left') continue;
+        if (
+          tombstone.deletedByPeerId !== this.identity.peerId &&
+          !this.isSameAccountPeer(tombstone.deletedByPeerId)
+        ) {
+          continue;
+        }
+        this.transport.sendFrame(peerId, {
+          type: 'room.deleted',
+          roomId: tombstone.roomId,
+          deletedByPeerId: tombstone.deletedByPeerId,
+          deletedAt: tombstone.deletedAt,
+          ...(tombstone.reason ? { reason: tombstone.reason } : {}),
+        });
+      }
+    }
   }
 
   syncRoomToGuest(roomId: RoomId, guestPeerId: PeerId): void {
@@ -1540,6 +1682,9 @@ export class RoomEngine {
     if (!rawRoom) {
       throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${roomId}`, 404);
     }
+    if (rawRoom.roomKind === 'primary') {
+      throw new TailAgentError('CANNOT_CLOSE_PRIMARY_ROOM', 'The primary personal chat cannot be closed', 400);
+    }
     if (rawRoom.ownerPeerId !== this.identity.peerId) {
       throw new TailAgentError('NOT_ROOM_OWNER', 'Only the room owner can close this room', 403);
     }
@@ -1585,11 +1730,127 @@ export class RoomEngine {
 
     this.router.interruptRoom(roomId);
     this.clearRoomAgentStatuses(roomId);
-    this.callbacks.onRoomUpdated(updatedRoom);
+    const decorated = this.emitRoomUpdated(updatedRoom);
     this.callbacks.onRoomClosed?.(roomId, reason);
     this.callbacks.onRoomMessage(notice);
     this.broadcastRoomSync(updatedRoom);
-    return updatedRoom;
+    return decorated;
+  }
+
+  deleteRoom(
+    roomId: RoomId,
+    reason = 'owner-deleted',
+  ): { readonly ok: true; readonly roomId: RoomId; readonly tombstone: RoomTombstone } {
+    const rawRoom = this.storage.getRoom(roomId);
+    if (!rawRoom) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${roomId}`, 404);
+    }
+    if (rawRoom.roomKind === 'primary') {
+      throw new TailAgentError('CANNOT_CLOSE_PRIMARY_ROOM', 'The primary personal chat cannot be deleted', 400);
+    }
+    if (!this.canManageRoom(rawRoom, this.identity.peerId)) {
+      throw new TailAgentError(
+        'NOT_ROOM_OWNER',
+        'Only the room owner or a same-account peer can delete this room',
+        403,
+      );
+    }
+
+    const nowMs = this.now();
+    const rejectedKnockIds = this.storage.rejectAllPendingKnocksForRoom(roomId, nowMs);
+    this.storage.revokeAllInvitesForRoom(roomId, nowMs);
+    const revokedGrants = this.storage.revokeAllGuestGrantsForRoom(roomId, nowMs, reason);
+    const deniedApprovalIds = this.storage.denyAllPendingAgentApprovalsForRoom(roomId, nowMs);
+    for (const approvalId of deniedApprovalIds) {
+      this.callbacks.onAgentApprovalResolved?.(approvalId, roomId, 'denied');
+    }
+    for (const grant of revokedGrants) {
+      this.transport.severRoomGuest(
+        roomId,
+        grant.peerId,
+        reason,
+        { type: 'room.closed', roomId, reason },
+        4403,
+      );
+      this.callbacks.onRoomGuestRevoked?.(roomId, grant.peerId, reason);
+    }
+
+    const remoteTargets = new Set<PeerId>(this.uniqueRemoteTrustedPeerIds(rawRoom));
+    if (rawRoom.ownerPeerId !== this.identity.peerId) {
+      remoteTargets.add(rawRoom.ownerPeerId);
+    }
+    for (const peer of this.storage.listPeers()) {
+      if (this.isSameAccountPeer(peer.peerId)) {
+        remoteTargets.add(peer.peerId);
+      }
+    }
+    remoteTargets.delete(this.identity.peerId);
+
+    this.router.interruptRoom(roomId, 'room-deleted');
+    this.clearRoomAgentStatuses(roomId);
+
+    const { tombstone } = this.storage.deleteRoom(roomId, this.identity.peerId, nowMs, reason);
+
+    this.callbacks.onRoomClosed?.(roomId, reason);
+    this.callbacks.onRoomDeleted?.({
+      roomId,
+      deletedByPeerId: this.identity.peerId,
+      deletedAt: nowMs,
+      reason,
+      rejectedKnockIds,
+    });
+
+    for (const targetPeerId of remoteTargets) {
+      this.transport.sendFrame(targetPeerId, {
+        type: 'room.deleted',
+        roomId,
+        deletedByPeerId: this.identity.peerId,
+        deletedAt: nowMs,
+        reason,
+      });
+    }
+
+    return { ok: true as const, roomId, tombstone };
+  }
+
+  leaveRoom(
+    roomId: RoomId,
+    reason = 'member-left',
+  ): { readonly ok: true; readonly roomId: RoomId; readonly tombstone: RoomTombstone } {
+    const rawRoom = this.storage.getRoom(roomId);
+    if (!rawRoom) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${roomId}`, 404);
+    }
+    if (rawRoom.ownerPeerId === this.identity.peerId) {
+      throw new TailAgentError(
+        'OWNER_CANNOT_LEAVE',
+        'Room owner cannot leave their own room; delete it instead',
+        400,
+      );
+    }
+
+    const nowMs = this.now();
+    const hostGrant = this.storage.getActiveRoomGrant(roomId, rawRoom.ownerPeerId, 'host');
+    if (hostGrant) {
+      this.storage.revokeRoomGrant(roomId, rawRoom.ownerPeerId, 'host', nowMs, reason);
+      this.transport.severRoomGuest(roomId, rawRoom.ownerPeerId, reason, undefined, 1000);
+    }
+
+    this.router.interruptRoom(roomId, 'room-left');
+    this.clearRoomAgentStatuses(roomId);
+
+    const { tombstone } = this.storage.deleteRoom(roomId, this.identity.peerId, nowMs, reason);
+
+    this.callbacks.onRoomClosed?.(roomId, reason);
+    this.callbacks.onRoomDeleted?.({
+      roomId,
+      deletedByPeerId: this.identity.peerId,
+      deletedAt: nowMs,
+      reason,
+      rejectedKnockIds: [],
+    });
+
+    return { ok: true as const, roomId, tombstone };
   }
 
   promoteGuestMembers(roomId: RoomId, peerId: PeerId, hostInfo: WsPromotedHostPeer): Room {
@@ -1785,10 +2046,31 @@ export class RoomEngine {
             const nowMs = this.now();
             this.storage.revokeRoomGrant(scopedRoomId, fromPeerId, 'host', nowMs, frame.reason);
             const closed = this.storage.closeRoom(scopedRoomId, nowMs);
-            if (closed) this.callbacks.onRoomUpdated(closed);
+            if (closed) this.emitRoomUpdated(closed);
             this.callbacks.onRoomClosed?.(scopedRoomId, frame.reason);
             this.callbacks.onRoomGuestRevoked?.(scopedRoomId, this.identity.peerId, frame.reason);
             this.transport.severRoomGuest(scopedRoomId, fromPeerId, frame.reason, undefined, 4403);
+          }
+          return;
+        case 'room.deleted':
+          if (frame.roomId !== scopedRoomId) return;
+          {
+            const nowMs = this.now();
+            const reason = frame.reason ?? 'owner-deleted';
+            this.storage.revokeRoomGrant(scopedRoomId, fromPeerId, 'host', nowMs, reason);
+            this.router.interruptRoom(scopedRoomId, 'room-deleted');
+            this.clearRoomAgentStatuses(scopedRoomId);
+            this.storage.deleteRoom(scopedRoomId, frame.deletedByPeerId, frame.deletedAt, reason);
+            this.callbacks.onRoomClosed?.(scopedRoomId, reason);
+            this.callbacks.onRoomDeleted?.({
+              roomId: scopedRoomId,
+              deletedByPeerId: frame.deletedByPeerId,
+              deletedAt: frame.deletedAt,
+              reason,
+              rejectedKnockIds: [],
+            });
+            this.callbacks.onRoomGuestRevoked?.(scopedRoomId, this.identity.peerId, reason);
+            this.transport.severRoomGuest(scopedRoomId, fromPeerId, reason, undefined, 4403);
           }
           return;
         case 'room.guest_promoted':
@@ -1810,9 +2092,51 @@ export class RoomEngine {
           this.logger.warn('Rejected room.sync from non-owner peer', { fromPeerId, roomId: frame.room.roomId });
           return;
         }
+        const tombstone = this.storage.getRoomTombstone(frame.room.roomId);
+        if (tombstone) {
+          if (
+            auth.kind === 'trusted' &&
+            this.isSameAccountPeer(fromPeerId) &&
+            tombstone.reason !== 'member-left'
+          ) {
+            this.transport.sendFrame(fromPeerId, {
+              type: 'room.deleted',
+              roomId: frame.room.roomId,
+              deletedByPeerId: tombstone.deletedByPeerId,
+              deletedAt: tombstone.deletedAt,
+              ...(tombstone.reason ? { reason: tombstone.reason } : {}),
+            });
+          }
+          return;
+        }
+        const existingLocal = this.storage.getRoom(frame.room.roomId);
+        if (
+          existingLocal &&
+          existingLocal.roomKind === 'primary' &&
+          frame.room.roomKind === 'primary'
+        ) {
+          const isSameAcct = this.isSameAccountPeer(fromPeerId);
+          const isInvitedEmptyLocalPrimary =
+            auth.kind === 'trusted' &&
+            existingLocal.roomId === 'rm_primary_local' &&
+            existingLocal.nextSeq <= 1 &&
+            frame.room.members.some((m) => m.peerId === this.identity.peerId);
+          if (!isSameAcct && !isInvitedEmptyLocalPrimary) {
+            return;
+          }
+          // Deterministic convergence for primary personal chat across same-account (or invited empty local) devices:
+          // accept incoming sync if sender has lexicographically smaller ownerPeerId, strictly newer messages, or invited us.
+          const shouldAdoptOwner =
+            isInvitedEmptyLocalPrimary ||
+            frame.room.ownerPeerId < existingLocal.ownerPeerId ||
+            (existingLocal.nextSeq <= 1 && frame.room.nextSeq > 1);
+          if (existingLocal.ownerPeerId === this.identity.peerId && !shouldAdoptOwner) {
+            return;
+          }
+        }
         const { room: normalized } = this.normalizeRoom(frame.room, { persist: false });
         const saved = this.storage.upsertRoom(normalized);
-        this.callbacks.onRoomUpdated(saved);
+        this.emitRoomUpdated(saved);
         for (const msg of frame.messages) {
           if (msg.roomId !== saved.roomId) continue;
           const { inserted, room: afterMsg } = this.storage.upsertReplicatedMessage(msg);
@@ -1824,13 +2148,115 @@ export class RoomEngine {
         return;
       }
 
+      case 'board.closed': {
+        if (auth.kind !== 'trusted') return;
+        const room = this.storage.getRoom(frame.roomId);
+        if (!room || room.roomKind !== 'ephemeral') return;
+        const authorized =
+          fromPeerId === room.ownerPeerId ||
+          fromPeerId === room.initiatorPeerId ||
+          this.isSameAccountPeer(fromPeerId);
+        if (!authorized) return;
+        const archived = this.storage.updateRoomBoardState(room.roomId, {
+          boardState: 'archived',
+          closedAt: frame.closedAt,
+          closeSummary: frame.summary,
+          updatedAt: Math.max(this.now(), frame.closedAt),
+        });
+        if (!archived) return;
+        this.router.interruptRoom(room.roomId, 'board-archived');
+        this.clearRoomAgentStatuses(room.roomId);
+        this.emitRoomUpdated(archived);
+        this.callbacks.onRoomClosed?.(room.roomId, frame.summary);
+        this.callbacks.onBoardClosed?.({
+          roomId: room.roomId,
+          summary: frame.summary,
+          closedAt: frame.closedAt,
+        });
+        return;
+      }
+
+      case 'room.deleted': {
+        if (auth.kind !== 'trusted') return;
+        const room = this.storage.getRoom(frame.roomId);
+        if (!room) {
+          if (this.storage.isRoomTombstoned(frame.roomId)) return;
+          if (!this.isSameAccountPeer(fromPeerId)) {
+            this.logger.warn('Ignored room.deleted for unknown room from non-same-account peer', {
+              fromPeerId,
+              roomId: frame.roomId,
+            });
+            return;
+          }
+          this.storage.recordRoomTombstone({
+            roomId: frame.roomId,
+            deletedByPeerId: frame.deletedByPeerId,
+            deletedAt: frame.deletedAt,
+            reason: frame.reason ?? 'remote-deleted',
+          });
+          return;
+        }
+        if (!this.canManageRoom(room, fromPeerId)) {
+          this.logger.warn('Rejected unauthorized room.deleted frame', {
+            fromPeerId,
+            roomId: frame.roomId,
+            ownerPeerId: room.ownerPeerId,
+          });
+          return;
+        }
+        const nowMs = this.now();
+        const reason = frame.reason ?? 'remote-deleted';
+        const rejectedKnockIds = this.storage.rejectAllPendingKnocksForRoom(frame.roomId, nowMs);
+        this.storage.revokeAllInvitesForRoom(frame.roomId, nowMs);
+        const revokedGrants = this.storage.revokeAllGuestGrantsForRoom(frame.roomId, nowMs, reason);
+        const deniedApprovalIds = this.storage.denyAllPendingAgentApprovalsForRoom(frame.roomId, nowMs);
+        for (const approvalId of deniedApprovalIds) {
+          this.callbacks.onAgentApprovalResolved?.(approvalId, frame.roomId, 'denied');
+        }
+        for (const grant of revokedGrants) {
+          this.transport.severRoomGuest(
+            frame.roomId,
+            grant.peerId,
+            reason,
+            { type: 'room.closed', roomId: frame.roomId, reason },
+            4403,
+          );
+          this.callbacks.onRoomGuestRevoked?.(frame.roomId, grant.peerId, reason);
+        }
+        const forwardTargets = room.ownerPeerId === this.identity.peerId
+          ? this.uniqueRemoteTrustedPeerIds(room).filter((id) => id !== fromPeerId)
+          : [];
+        this.router.interruptRoom(frame.roomId, 'room-deleted');
+        this.clearRoomAgentStatuses(frame.roomId);
+        this.storage.deleteRoom(frame.roomId, frame.deletedByPeerId, frame.deletedAt, reason);
+        this.callbacks.onRoomClosed?.(frame.roomId, reason);
+        this.callbacks.onRoomDeleted?.({
+          roomId: frame.roomId,
+          deletedByPeerId: frame.deletedByPeerId,
+          deletedAt: frame.deletedAt,
+          reason,
+          rejectedKnockIds,
+        });
+        for (const targetPeerId of forwardTargets) {
+          this.transport.sendFrame(targetPeerId, {
+            type: 'room.deleted',
+            roomId: frame.roomId,
+            deletedByPeerId: frame.deletedByPeerId,
+            deletedAt: frame.deletedAt,
+            reason,
+          });
+        }
+        return;
+      }
+
       case 'room.message': {
+        if (this.storage.isRoomTombstoned(frame.message.roomId)) return;
         const room = this.storage.getRoom(frame.message.roomId);
         if (!room || room.ownerPeerId !== fromPeerId) return;
         const { inserted, room: updatedRoom } = this.storage.upsertReplicatedMessage(frame.message);
         if (!inserted) return;
         this.clearAgentStatusForMessage(frame.message);
-        this.callbacks.onRoomUpdated(updatedRoom);
+        this.emitRoomUpdated(updatedRoom);
         this.callbacks.onRoomMessage(frame.message);
         this.router.routeMessage(updatedRoom, frame.message);
         return;
@@ -2099,6 +2525,25 @@ export class RoomEngine {
       }
 
       case 'room.send': {
+        const tombstone = this.storage.getRoomTombstone(frame.roomId);
+        if (tombstone) {
+          this.transport.sendFrame(fromPeerId, {
+            type: 'room.ack',
+            requestId: frame.requestId,
+            ok: false,
+            error: 'Room has been deleted',
+          });
+          if (this.isSameAccountPeer(fromPeerId) && tombstone.reason !== 'member-left') {
+            this.transport.sendFrame(fromPeerId, {
+              type: 'room.deleted',
+              roomId: frame.roomId,
+              deletedByPeerId: tombstone.deletedByPeerId,
+              deletedAt: tombstone.deletedAt,
+              ...(tombstone.reason ? { reason: tombstone.reason } : {}),
+            });
+          }
+          return;
+        }
         const room = this.storage.getRoom(frame.roomId);
         if (!room || room.ownerPeerId !== this.identity.peerId) {
           this.transport.sendFrame(fromPeerId, {
@@ -2352,11 +2797,28 @@ export class RoomEngine {
     }
 
     const isSenderGuest = this.isPeerRoomGuest(room, input.senderPeerId);
-    const mentionedAgents = resolveMentionedAgents(room, input.content, sender.memberId, {
+    let mentionedAgents = resolveMentionedAgents(room, input.content, sender.memberId, {
       senderKind: input.senderKind,
       senderPeerId: input.senderPeerId,
       senderHandle: sender.handle,
     });
+    // Personal Bot Routing in Primary Chat:
+    // If a human posts with NO explicit @mention in a roomKind === 'primary' room,
+    // default-wake the local machine's own agent (senderPeerId).
+    // Legacy rooms strictly preserve H2H = 0 tokens.
+    if (
+      input.senderKind === 'human' &&
+      room.roomKind === 'primary' &&
+      !isSenderGuest &&
+      mentionedAgents.length === 0
+    ) {
+      const senderDeviceAgent = room.members.find(
+        (m) => m.kind === 'agent' && m.peerId === input.senderPeerId,
+      );
+      if (senderDeviceAgent) {
+        mentionedAgents = [senderDeviceAgent];
+      }
+    }
     const chainId = input.senderKind === 'human' ? makeChainId() : (input.chainId ?? makeChainId());
     const hop = input.senderKind === 'human' ? 0 : Math.max(1, input.hop ?? 1);
     const senderDeviceName = this.resolvePeerDisplayName(input.senderPeerId);
@@ -2470,16 +2932,17 @@ export class RoomEngine {
   }
 
   private broadcastRoomSync(room: Room): void {
+    const { canManage: _omitted, ...wireRoom } = room;
     const messages = this.storage.getRoomMessages(room.roomId, { afterSeq: 0, limit: 1000 });
     for (const peerId of this.uniqueRemoteTrustedPeerIds(room)) {
-      this.transport.sendFrame(peerId, { type: 'room.sync', room, messages });
+      this.transport.sendFrame(peerId, { type: 'room.sync', room: wireRoom, messages });
     }
     for (const grant of this.storage.listRoomGrants({ roomId: room.roomId, role: 'guest', activeOnly: true })) {
       const guestMessages = this.storage.getGuestVisibleMessages(room.roomId, grant.joinedSeq, grant.historyBackfill, 1000);
       this.transport.sendFrameToRoomGuest(room.roomId, grant.peerId, {
         type: 'room.sync',
-        room: this.projectRoomForGuest(room, grant),
-        messages: guestMessages.map((m) => this.projectMessageForGuest(m, room, grant)),
+        room: this.projectRoomForGuest(wireRoom, grant),
+        messages: guestMessages.map((m) => this.projectMessageForGuest(m, wireRoom, grant)),
       });
     }
   }

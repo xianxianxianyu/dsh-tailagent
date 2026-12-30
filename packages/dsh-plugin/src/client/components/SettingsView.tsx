@@ -13,6 +13,7 @@ import {
   IconTrashOutlineRegular,
   Input,
   StateDot,
+  Switch,
   Tag,
   writeClipboard,
 } from '@deepseek-ai/dsh-client-ui-primitives/client';
@@ -50,6 +51,11 @@ interface SettingsViewProps {
   readonly onBack: () => void;
   readonly onUpdateProfile: (displayName: string, agentHandle: string) => Promise<void>;
   readonly onUpdateNodeSettings: (patch: Partial<NodeAgentSettings>) => Promise<void>;
+  readonly onSetHomeWorkspace: (input: { readonly path?: string; readonly resetDefault?: boolean }) => Promise<void>;
+  readonly onUpdateHomeWorkspacePolicy: (policy: {
+    readonly autoApproveBoundWorkspaceFiles?: boolean;
+    readonly syncHomeWorkspaceToDshSidebar?: boolean;
+  }) => Promise<void>;
   readonly onQuickGenerateCode: () => void;
   readonly onOpenPairing: (tab: 'lan' | 'tailnet', prefillEndpoint?: string) => void;
   readonly onOpenJoinLanRoom: () => void;
@@ -95,6 +101,8 @@ export function SettingsView({
   onBack,
   onUpdateProfile,
   onUpdateNodeSettings,
+  onSetHomeWorkspace,
+  onUpdateHomeWorkspacePolicy,
   onQuickGenerateCode,
   onOpenPairing,
   onOpenJoinLanRoom,
@@ -132,6 +140,11 @@ export function SettingsView({
   const [handModel, setHandModel] = useState(snapshot?.nodeSettings?.handModel ?? 'gemini-4-neon-high');
   const [savingDefaults, setSavingDefaults] = useState(false);
 
+  const [homeWsInput, setHomeWsInput] = useState(snapshot?.homeWorkspace?.path ?? '');
+  const [savingHomeWs, setSavingHomeWs] = useState(false);
+  const [savingHomeWsPolicy, setSavingHomeWsPolicy] = useState(false);
+  const [homeWsError, setHomeWsError] = useState<string | null>(null);
+
   const [pbFilter, setPbFilter] = useState('');
   const [tombstonesOpen, setTombstonesOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -162,6 +175,11 @@ export function SettingsView({
     snapshot?.nodeSettings?.handCli,
     snapshot?.nodeSettings?.handModel,
   ]);
+
+  useEffect(() => {
+    if (!snapshot?.homeWorkspace?.path) return;
+    setHomeWsInput(snapshot.homeWorkspace.path);
+  }, [snapshot?.homeWorkspace?.path]);
 
   const activeCode = snapshot?.activeCodes.at(-1) ?? null;
   const activeInvite = snapshot?.roomInvites?.[0] ?? null;
@@ -546,7 +564,7 @@ export function SettingsView({
               </div>
               <div className="ta-card-footer-row">
                 <span className="ta-mono-muted">
-                  {snapshot ? `${snapshot.self.peerId} · :${snapshot.self.peerPort} · v${snapshot.self.pluginVersion ?? '0.8.2'}` : ''}
+                  {snapshot ? `${snapshot.self.peerId} · :${snapshot.self.peerPort} · v${snapshot.self.pluginVersion ?? '0.8.3'}` : ''}
                 </span>
                 <Button
                   variant="outline"
@@ -640,27 +658,141 @@ export function SettingsView({
 
         {activeTab === 'workspace' && (
           <div className="ta-settings-pane" role="tabpanel">
+            <section className="ta-card" data-testid="ta-settings-home-workspace">
+              <div className="ta-card-head-row">
+                <div className="ta-settings-ws-title-group">
+                  <div className="ta-card-title">{t('settings.homeWsTitle')}</div>
+                  {snapshot?.homeWorkspace && !snapshot.homeWorkspace.isDefault && (
+                    <Tag tone="info">{t('settings.homeWsCustomTag')}</Tag>
+                  )}
+                </div>
+                {snapshot?.homeWorkspace && !snapshot.homeWorkspace.isDefault && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    data-testid="ta-home-ws-reset-btn"
+                    disabled={savingHomeWs}
+                    onClick={async () => {
+                      setSavingHomeWs(true);
+                      setHomeWsError(null);
+                      try {
+                        await onSetHomeWorkspace({ resetDefault: true });
+                      } catch (err) {
+                        setHomeWsError(err instanceof Error ? err.message : String(err));
+                      } finally {
+                        setSavingHomeWs(false);
+                      }
+                    }}
+                  >
+                    {t('settings.homeWsReset')}
+                  </Button>
+                )}
+              </div>
+
+              {snapshot?.homeWorkspace && (
+                <div className="ta-home-ws-summary">
+                  <div className="ta-home-ws-current-path" data-testid="ta-home-ws-current-path" title={snapshot.homeWorkspace.path}>
+                    <IconFolderOpenOutlineRegular size={14} />
+                    <span>{snapshot.homeWorkspace.path}</span>
+                  </div>
+                  <div className="ta-home-ws-meta-line" data-testid="ta-home-ws-meta">
+                    {formatTemplate(t('settings.homeWsMeta'), {
+                      rooms: snapshot.homeWorkspace.roomMemoryCount,
+                      skills: snapshot.homeWorkspace.skillCount,
+                      tasks: snapshot.homeWorkspace.localTaskCount ?? (snapshot.localTaskPool?.length ?? 0),
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="ta-home-ws-switch-row">
+                <Input
+                  id="ta-home-ws-input"
+                  data-testid="ta-home-ws-input"
+                  value={homeWsInput}
+                  placeholder={t('settings.homeWsPathPlaceholder')}
+                  onChange={(e) => {
+                    setHomeWsInput(e.target.value);
+                    if (homeWsError) setHomeWsError(null);
+                  }}
+                />
+                <Button
+                  variant="primary"
+                  size="sm"
+                  data-testid="ta-home-ws-apply-btn"
+                  disabled={savingHomeWs || !homeWsInput.trim()}
+                  onClick={async () => {
+                    setSavingHomeWs(true);
+                    setHomeWsError(null);
+                    try {
+                      await onSetHomeWorkspace({ path: homeWsInput.trim() });
+                    } catch (err) {
+                      setHomeWsError(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setSavingHomeWs(false);
+                    }
+                  }}
+                >
+                  {t('settings.homeWsApply')}
+                </Button>
+              </div>
+              {homeWsError && <div className="ta-form-error" data-testid="ta-home-ws-error">{homeWsError}</div>}
+
+              <div className="ta-home-ws-policy-row">
+                <div className="ta-home-ws-policy-copy">
+                  <span className="ta-home-ws-policy-label">{t('settings.homeWsAutoApproveLabel')}</span>
+                  <span className="ta-home-ws-policy-hint" id="ta-home-ws-auto-approve-hint">
+                    {t('settings.homeWsAutoApproveHint')}
+                  </span>
+                </div>
+                <div data-testid="ta-home-ws-auto-approve">
+                  <Switch
+                    checked={snapshot?.homeWorkspace?.autoApproveBoundWorkspaceFiles ?? true}
+                    disabled={savingHomeWsPolicy}
+                    label={t('settings.homeWsAutoApproveLabel')}
+                    describedBy="ta-home-ws-auto-approve-hint"
+                    onChange={async (next) => {
+                      setSavingHomeWsPolicy(true);
+                      try {
+                        await onUpdateHomeWorkspacePolicy({ autoApproveBoundWorkspaceFiles: next });
+                      } finally {
+                        setSavingHomeWsPolicy(false);
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="ta-home-ws-policy-row">
+                <div className="ta-home-ws-policy-copy">
+                  <span className="ta-home-ws-policy-label">{t('settings.homeWsSyncSidebarLabel')}</span>
+                  <span className="ta-home-ws-policy-hint" id="ta-home-ws-sync-sidebar-hint">
+                    {t('settings.homeWsSyncSidebarHint')}
+                  </span>
+                </div>
+                <div data-testid="ta-home-ws-sync-sidebar">
+                  <Switch
+                    checked={snapshot?.homeWorkspace?.syncHomeWorkspaceToDshSidebar ?? true}
+                    disabled={savingHomeWsPolicy}
+                    label={t('settings.homeWsSyncSidebarLabel')}
+                    describedBy="ta-home-ws-sync-sidebar-hint"
+                    onChange={async (next) => {
+                      setSavingHomeWsPolicy(true);
+                      try {
+                        await onUpdateHomeWorkspacePolicy({ syncHomeWorkspaceToDshSidebar: next });
+                      } finally {
+                        setSavingHomeWsPolicy(false);
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+            </section>
+
             <section className="ta-card" data-testid="ta-settings-room-workspaces">
               <div className="ta-card-head-row">
                 <div className="ta-settings-ws-title-group">
                   <div className="ta-card-title">{t('settings.roomWorkspacesTitle')}</div>
-                  {rooms.length > 1 && targetRoom ? (
-                    <select
-                      className="ta-settings-room-select"
-                      data-testid="ta-settings-room-select"
-                      value={targetRoom.roomId}
-                      aria-label={t('sidebar.rooms')}
-                      onChange={(e) => onSelectRoom(e.target.value)}
-                    >
-                      {rooms.map((item) => (
-                        <option key={item.roomId} value={item.roomId}>
-                          #{item.name}
-                        </option>
-                      ))}
-                    </select>
-                  ) : targetRoom ? (
-                    <span className="ta-settings-room-pill">#{targetRoom.name}</span>
-                  ) : null}
                 </div>
                 {targetRoom && !isGuestInTargetRoom && targetRoom.closedAt === null && (
                   <Button
@@ -735,7 +867,7 @@ export function SettingsView({
               <div className="ta-card-footer-row">
                 <span className="ta-mono-muted">{t('settings.defaultsDesc')}</span>
                 <Button
-                  variant="primary"
+                  variant="outline"
                   size="sm"
                   disabled={savingDefaults}
                   onClick={() => void handleSaveDefaults()}

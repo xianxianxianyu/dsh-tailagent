@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { isAbsolute, join, resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { installModelSelection, type AgentHandle, type AgentSetup } from '@deepseek-ai/dsh-agent';
 import '@deepseek-ai/dsh-agent-default-model';
@@ -10,6 +11,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-tools';
 import {
   formatRoomWakeSessionId,
+  isPathConfinedWithin,
   isRecord,
   parseApprovalId,
   SAFE_INLINE_IMAGE_MIME_TYPES,
@@ -52,9 +54,153 @@ interface ApprovalRequestLike {
   readonly agent?: { readonly id?: unknown };
   readonly toolName: string;
   readonly callId?: unknown;
+  readonly args?: unknown;
+  readonly input?: unknown;
+  readonly parameters?: unknown;
   readonly reason?: string;
   readonly displayReason?: { readonly en: string; readonly [locale: string]: string };
   readonly signal?: AbortSignal;
+}
+
+const AUTO_APPROVABLE_FILE_TOOLS = new Set<string>([
+  'read_file',
+  'write_file',
+  'edit_file',
+  'apply_patch',
+  'create_file',
+  'list_dir',
+  'list_directory',
+  'view_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'read',
+  'write',
+  'edit',
+  'ls',
+  'glob',
+  'grep',
+]);
+
+const FORBIDDEN_AUTO_APPROVE_TOOL_PATTERN = /(?:bash|shell|exec|cmd|pwsh|powershell|terminal|command|fetch|http|curl|net|web)/i;
+
+function parseRawToolArgs(rawArgs: unknown): unknown {
+  if (typeof rawArgs === 'string') {
+    const trimmed = rawArgs.trim();
+    if (!trimmed) return undefined;
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return trimmed;
+    }
+  }
+  return rawArgs;
+}
+
+function extractPatchFilePaths(patchText: string): string[] {
+  const paths: string[] = [];
+  const headerRe = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$|^\*\*\*\s+Move\s+to:\s*(.+)$/gm;
+  let match: RegExpExecArray | null;
+  while ((match = headerRe.exec(patchText)) !== null) {
+    const candidate = (match[1] ?? match[2] ?? '').trim();
+    if (candidate) paths.push(candidate);
+  }
+  return paths;
+}
+
+function extractToolTargetPaths(toolName: string, rawArgs: unknown): string[] {
+  const parsed = parseRawToolArgs(rawArgs);
+  const paths: string[] = [];
+  const add = (val: unknown) => {
+    if (typeof val === 'string' && val.trim()) {
+      paths.push(val.trim());
+    } else if (Array.isArray(val)) {
+      for (const item of val) {
+        if (typeof item === 'string' && item.trim()) paths.push(item.trim());
+      }
+    }
+  };
+
+  if (typeof parsed === 'string') {
+    if (toolName.toLowerCase() === 'apply_patch') {
+      paths.push(...extractPatchFilePaths(parsed));
+    }
+    return [...new Set(paths)];
+  }
+
+  if (!isRecord(parsed)) return [];
+  for (const key of [
+    'path',
+    'file_path',
+    'filePath',
+    'target_file',
+    'targetFile',
+    'TargetFile',
+    'AbsolutePath',
+    'DirectoryPath',
+    'SearchPath',
+    'dir',
+    'directory',
+    'files',
+    'paths',
+    'destination',
+    'dest',
+    'source',
+    'src',
+  ]) {
+    add(parsed[key]);
+  }
+  if (toolName.toLowerCase() === 'apply_patch') {
+    for (const key of ['patch', 'input', 'diff', 'content']) {
+      if (typeof parsed[key] === 'string') {
+        paths.push(...extractPatchFilePaths(parsed[key]));
+      }
+    }
+  }
+  return [...new Set(paths)];
+}
+
+export function evaluateExtraDirsFileAutoApproval(input: {
+  readonly autoApproveEnabled: boolean;
+  readonly isAuthorizedOwner: boolean;
+  readonly toolName: string;
+  readonly rawArgs: unknown;
+  readonly cwd: string;
+  readonly extraDirs: readonly string[];
+}): { readonly allow: boolean; readonly paths: readonly string[]; readonly reason: string } {
+  if (!input.autoApproveEnabled) {
+    return { allow: false, paths: [], reason: 'policy_disabled' };
+  }
+  if (!input.isAuthorizedOwner) {
+    return { allow: false, paths: [], reason: 'unauthorized_actor' };
+  }
+  const normalizedTool = input.toolName.trim().toLowerCase();
+  if (
+    !normalizedTool ||
+    FORBIDDEN_AUTO_APPROVE_TOOL_PATTERN.test(normalizedTool) ||
+    !AUTO_APPROVABLE_FILE_TOOLS.has(normalizedTool)
+  ) {
+    return { allow: false, paths: [], reason: 'tool_not_allowlisted' };
+  }
+  if (input.extraDirs.length === 0) {
+    return { allow: false, paths: [], reason: 'no_extra_dirs' };
+  }
+  const extracted = extractToolTargetPaths(normalizedTool, input.rawArgs);
+  if (extracted.length === 0) {
+    return { allow: false, paths: [], reason: 'no_target_paths' };
+  }
+
+  for (const rawTarget of extracted) {
+    if (rawTarget.includes('\0')) {
+      return { allow: false, paths: extracted, reason: 'invalid_path' };
+    }
+    const absTarget = isAbsolute(rawTarget) ? resolve(rawTarget) : resolve(input.cwd, rawTarget);
+    const confined = input.extraDirs.some((dir) => isPathConfinedWithin(dir, absTarget));
+    if (!confined) {
+      return { allow: false, paths: extracted, reason: 'path_outside_extra_dirs' };
+    }
+  }
+
+  return { allow: true, paths: extracted, reason: 'allowed_extra_dir_file_tool' };
 }
 
 interface AgentPresetRegistryLike {
@@ -242,33 +388,63 @@ interface HandleResolution {
   readonly healedFromLockConflict: boolean;
 }
 
-function resolveMouthSessionCwd(node: TailAgentNode, roomId: RoomId): string {
-  if (typeof node.listRoomWorkspaces !== 'function') {
-    return process.cwd();
-  }
-  try {
-    const bindings = node.listRoomWorkspaces(roomId);
-    const validDirs: string[] = [];
-    for (const binding of bindings) {
-      if (binding.workspace.status === 'removed') continue;
-      const wsPath = binding.workspace.path;
-      if (!wsPath || !existsSync(wsPath)) continue;
+export function resolveMouthWorkspaceLayout(
+  node: TailAgentNode,
+  roomId: RoomId,
+): { readonly cwd: string; readonly extraDirs: readonly string[] } {
+  let homeDir: string | null = null;
+  if (typeof node.getHomeWorkspacePath === 'function') {
+    const rawHome = node.getHomeWorkspacePath();
+    if (rawHome && existsSync(rawHome)) {
       try {
-        if (statSync(wsPath).isDirectory()) {
-          validDirs.push(realpathSync(wsPath));
-        }
+        homeDir = realpathSync(rawHome);
       } catch {
-        // Ignore unreadable workspace paths.
+        homeDir = rawHome;
       }
+    } else if (rawHome) {
+      homeDir = rawHome;
     }
-    const uniqueDirs = [...new Set(validDirs)];
-    if (uniqueDirs.length === 1 && uniqueDirs[0]) {
-      return uniqueDirs[0];
-    }
-  } catch {
-    // Fall back safely when workspace store is unavailable.
+  } else if (typeof node.dataDir === 'string' && node.dataDir.trim()) {
+    const fallbackHome = join(node.dataDir, 'workspace');
+    homeDir = existsSync(fallbackHome) ? realpathSync(fallbackHome) : fallbackHome;
   }
-  return process.cwd();
+
+  const validBoundDirs: string[] = [];
+  if (typeof node.listRoomWorkspaces === 'function') {
+    try {
+      const bindings = node.listRoomWorkspaces(roomId);
+      for (const binding of bindings) {
+        if (binding.workspace.status === 'removed') continue;
+        const wsPath = binding.workspace.path;
+        if (!wsPath || !existsSync(wsPath)) continue;
+        try {
+          if (statSync(wsPath).isDirectory()) {
+            validBoundDirs.push(realpathSync(wsPath));
+          }
+        } catch {
+          // Ignore unreadable workspace paths.
+        }
+      }
+    } catch {
+      // Ignore unavailable workspace store.
+    }
+  }
+  const uniqueBoundDirs = [...new Set(validBoundDirs)];
+  const fallbackCwd = homeDir ?? process.cwd();
+
+  if (uniqueBoundDirs.length === 1 && uniqueBoundDirs[0]) {
+    const cwd = uniqueBoundDirs[0];
+    const extraDirs = homeDir && homeDir !== cwd ? [homeDir] : [];
+    return { cwd, extraDirs };
+  }
+
+  const cwd = fallbackCwd;
+  const extraDirs = uniqueBoundDirs.filter((dir) => dir !== cwd);
+  return { cwd, extraDirs };
+}
+
+function resolveMouthSessionCwd(node: TailAgentNode, roomId: RoomId): string {
+  return resolveMouthWorkspaceLayout(node, roomId).cwd;
 }
 
 function buildCarryoverSummary(messages: readonly RoomMessage[]): string | null {
@@ -290,6 +466,8 @@ function formatEpochRotationLabel(reason: string): string {
       return 'auto-rotated after idle gap';
     case 'manual_reset':
       return 'manual reset';
+    case 'home_workspace_changed':
+      return 'home workspace switched';
     default:
       return reason;
   }
@@ -484,6 +662,8 @@ export function formatWakePrompt(
     }[];
     readonly materializedAttachments?: readonly MaterializedWakeAttachment[];
     readonly epochCarryover?: EpochCarryoverContext;
+    readonly frozenMemoryMd?: string | null;
+    readonly extraDirs?: readonly string[];
   },
 ): string {
   const selfHandle = request.targetAgent.handle;
@@ -538,18 +718,42 @@ export function formatWakePrompt(
     for (const item of context.materializedAttachments) {
       const a = item.attachment;
       const sizeStr = formatAttachmentBytes(a.sizeBytes);
+      const kind = a.kind ?? (
+        a.mimeType.startsWith('image/') && a.mimeType !== 'image/svg+xml'
+          ? 'image'
+          : a.mimeType.startsWith('video/')
+            ? 'video'
+            : a.mimeType.startsWith('audio/')
+              ? 'audio'
+              : 'file'
+      );
+      const metaParts = [kind, a.mimeType, sizeStr];
+      if (a.width && a.height) metaParts.push(`${a.width}x${a.height}`);
+      if (a.durationSec !== undefined && Number.isFinite(a.durationSec) && a.durationSec > 0) {
+        metaParts.push(`${a.durationSec.toFixed(1)}s`);
+      }
+      const metaSummary = metaParts.join(', ');
       if (item.localPath) {
-        attachmentLines.push(`- [seq=${item.seq}] ${a.name} (${a.mimeType}, ${sizeStr}) -> ${item.localPath}`);
+        attachmentLines.push(`- [seq=${item.seq}] ${a.name} (${metaSummary}) -> ${item.localPath}`);
       } else {
-        attachmentLines.push(`- [seq=${item.seq}] ${a.name} (${a.mimeType}, ${sizeStr}) -> unavailable (${item.error ?? 'download failed'})`);
+        attachmentLines.push(`- [seq=${item.seq}] ${a.name} (${metaSummary}) -> unavailable (${item.error ?? 'download failed'})`);
       }
     }
+  }
+
+  const memoryLines: string[] = [];
+  if (context?.frozenMemoryMd && context.frozenMemoryMd.trim()) {
+    memoryLines.push('', context.frozenMemoryMd.trim());
+  }
+  if (context?.extraDirs && context.extraDirs.length > 0) {
+    memoryLines.push('', 'Additional accessible room directories:', ...context.extraDirs.map((d) => `- ${d}`));
   }
 
   return [
     `[TailAgent Room: ${request.room.name} | id=${request.room.roomId} | hop=${request.hop}/${request.maxHops}]`,
     `You are @${selfHandle} (Agent).`,
     `Agents in room: ${agents}`,
+    ...memoryLines,
     ...wsLines,
     ...carryoverLines,
     'Unread delta messages since your last turn:',
@@ -561,6 +765,7 @@ export function formatWakePrompt(
     '- Do NOT call `tailagent_room_send` (it is disabled inside wake sessions because it posts as the human user). Use `tailagent_room_read` only if you need older history.',
     '- Do NOT call `ask_user_question` (it is disabled inside room wake sessions). If you need clarification or confirmation from the human, ask directly in your normal reply text.',
     `- Do NOT @mention your own handle (@${selfHandle}). Only include another agent's @handle if you intentionally want to wake them for the next turn; omit @mentions to conclude cleanly.`,
+    '- Personal Swarm & Task Pool rule: in Primary Chat, prompts without @mentions wake the local machine; @peer mentions target that peer directly. For multi-machine background collaboration, use `tailagent_board_create` / `tailagent_board_post` / `tailagent_board_read` / `tailagent_board_close` (respecting callDepth < 3 and closing only when linked tasks finish). Before executing repo work locally, call `tailagent_task_lookup` then `tailagent_task_run` (or `tailagent_task_inspect`) to safely reuse warm `workSession`s without flock collisions.',
     '- Mouth Task Drafting rule: when asked to plan, draft, or revise a task, inspect `tailagent_playbook_list` / `tailagent_playbook_get` and `tailagent_workspace_list`, then call `tailagent_task_draft` or `tailagent_task_revise`. Write Goal, Playbook, Target Project/Workspace, Acceptance Criteria, and Constraints cleanly WITHOUT fabricating unverified source file paths or symbol internals; ask the human to review and click Confirm & Dispatch in the Task Panel.',
   ].join('\n');
 }
@@ -624,6 +829,7 @@ export class DshAgentWakeBridge {
   private readonly approvalDisposers: (() => void)[] = [];
   private readonly activeTurns = new Set<Promise<void>>();
   private unsubscribeNodeEvents: (() => void) | null = null;
+  private lastHomeWorkspacePath: string | null = null;
   private disposed = false;
 
   constructor(
@@ -656,6 +862,9 @@ export class DshAgentWakeBridge {
       this.wakeEpochTokenBudget = opts.wakeEpochTokenBudget ?? DEFAULT_WAKE_EPOCH_TOKEN_BUDGET;
       this.now = opts.now ?? Date.now;
     }
+    if (typeof this.node.getHomeWorkspacePath === 'function') {
+      this.lastHomeWorkspacePath = this.node.getHomeWorkspacePath();
+    }
     this.registerApprovalListener(this.ctx);
     this.subscribeNodeLifecycle();
   }
@@ -664,9 +873,47 @@ export class DshAgentWakeBridge {
     if (typeof this.node.subscribe !== 'function') return;
     this.unsubscribeNodeEvents = this.node.subscribe((event) => {
       if (this.disposed) return;
-      if (event.type === 'room.closed') {
+      if (event.type === 'home_workspace.changed') {
+        const nextPath = event.homeWorkspace.path;
+        if (this.lastHomeWorkspacePath !== null && nextPath === this.lastHomeWorkspacePath) {
+          return;
+        }
+        this.lastHomeWorkspacePath = nextPath;
+        const roomIdsToRotate = new Set<RoomId>(this.handles.keys());
+        for (const activeRoomId of this.activeTurnsByRoom.keys()) {
+          roomIdsToRotate.add(activeRoomId);
+        }
+        if (typeof this.node.listRooms === 'function') {
+          for (const r of this.node.listRooms()) {
+            roomIdsToRotate.add(r.roomId);
+          }
+        }
+        for (const rId of roomIdsToRotate) {
+          this.activeTurnsByRoom.get(rId)?.disposeCancel();
+          void this.disposeRoomHandle(rId, 'home_workspace_changed');
+          if (typeof this.node.advanceRoomWakeEpoch === 'function') {
+            try {
+              const room = this.node.listRooms().find((item) => item.roomId === rId);
+              if (room) {
+                this.node.advanceRoomWakeEpoch(rId, {
+                  reason: 'home_workspace_changed',
+                  summary: null,
+                  cursorSeq: Math.max(0, room.nextSeq - 1),
+                });
+              }
+            } catch {
+              // Ignore if room was concurrently removed.
+            }
+          }
+        }
+        return;
+      }
+      if (event.type === 'room.closed' || event.type === 'room.deleted') {
         this.activeTurnsByRoom.get(event.roomId)?.disposeCancel();
-        void this.disposeRoomHandle(event.roomId, 'room_closed');
+        void this.disposeRoomHandle(
+          event.roomId,
+          event.type === 'room.deleted' ? 'room_deleted' : 'room_closed',
+        );
         return;
       }
       if (event.type === 'room.updated' && event.room.closedAt !== null) {
@@ -835,7 +1082,10 @@ export class DshAgentWakeBridge {
     let lastPhaseSent = '';
     let activeThinkingStep: MutableTraceStep | null = null;
     let stepSeq = 0;
-    const activeToolCalls = new Map<string, { readonly step: MutableTraceStep; readonly command?: string }>();
+    const activeToolCalls = new Map<
+      string,
+      { readonly step: MutableTraceStep; readonly command?: string; readonly toolName?: string; readonly rawArgs?: unknown }
+    >();
     const waitingApprovalIds = new Set<ApprovalId>();
 
     const clearTraceTimer = () => {
@@ -983,6 +1233,23 @@ export class DshAgentWakeBridge {
       if (resolvedHandle.healedFromLockConflict) {
         needsEpochBackfill = true;
       }
+      const isFirstTurnOfEpoch = epochRecord.lastWakeAt === null;
+      if (typeof this.node.freezeRoomWakeEpochMemory === 'function') {
+        try {
+          epochRecord = this.node.freezeRoomWakeEpochMemory(roomId);
+        } catch {
+          // Non-fatal if home workspace memory is unavailable in lightweight mocks.
+        }
+      }
+      const workspaceLayout = resolveMouthWorkspaceLayout(this.node, roomId);
+      const triggerSenderIsGuest = request.room.members.some(
+        (m) => m.peerId === request.triggerMessage.senderPeerId && m.isGuest === true,
+      );
+      const triggerSenderIsSameAccountOwner =
+        !triggerSenderIsGuest &&
+        (typeof this.node.isSameAccountPeer === 'function'
+          ? this.node.isSameAccountPeer(request.triggerMessage.senderPeerId)
+          : request.triggerMessage.senderPeerId === request.room.ownerPeerId);
       if (this.disposed || request.signal.aborted) {
         if (isUserStopReason(request.signal.reason)) {
           const nowMs = Date.now();
@@ -1068,13 +1335,16 @@ export class DshAgentWakeBridge {
         };
       }
 
+      const frozenMemoryForPrompt = isFirstTurnOfEpoch ? (epochRecord.frozenMemoryMd ?? undefined) : undefined;
       const promptText = formatWakePrompt(
         request,
-        boundWorkspaces || materializedAttachments.length > 0 || epochCarryover
+        boundWorkspaces || materializedAttachments.length > 0 || epochCarryover || frozenMemoryForPrompt || workspaceLayout.extraDirs.length > 0
           ? {
               ...(boundWorkspaces ? { boundWorkspaces } : {}),
               ...(materializedAttachments.length > 0 ? { materializedAttachments } : {}),
               ...(epochCarryover ? { epochCarryover } : {}),
+              ...(frozenMemoryForPrompt ? { frozenMemoryMd: frozenMemoryForPrompt } : {}),
+              ...(workspaceLayout.extraDirs.length > 0 ? { extraDirs: workspaceLayout.extraDirs } : {}),
             }
           : undefined,
       );
@@ -1283,6 +1553,37 @@ export class DshAgentWakeBridge {
           const sandbox = extractSandboxMode(req.reason);
           const nowMs = Date.now();
 
+          const rawArgs = trackedCall?.rawArgs ?? req.args ?? req.input ?? req.parameters;
+          const autoApproveEnabled =
+            typeof this.node.isAutoApproveBoundWorkspaceFilesEnabled === 'function'
+              ? this.node.isAutoApproveBoundWorkspaceFilesEnabled()
+              : false;
+          const autoDecision = evaluateExtraDirsFileAutoApproval({
+            autoApproveEnabled,
+            isAuthorizedOwner: triggerSenderIsSameAccountOwner,
+            toolName: req.toolName,
+            rawArgs,
+            cwd: workspaceLayout.cwd,
+            extraDirs: workspaceLayout.extraDirs,
+          });
+          if (autoDecision.allow) {
+            if (activeThinkingStep) {
+              finishStep(activeThinkingStep, 'done', nowMs);
+            }
+            steps.push({
+              id: `auto_apr_${approvalId}`,
+              kind: 'notice',
+              title: '按房间工作区白名单自动放行文件操作',
+              detail: truncateText(`${req.toolName}: ${autoDecision.paths.join(', ')}`, MAX_DETAIL_CHARS),
+              status: 'done',
+              startedAt: nowMs,
+              finishedAt: nowMs,
+              durationMs: 0,
+            });
+            emitTrace(true, req.toolName);
+            return Promise.resolve('allowed-once');
+          }
+
           if (activeThinkingStep) {
             finishStep(activeThinkingStep, 'done', nowMs);
           }
@@ -1449,7 +1750,12 @@ export class DshAgentWakeBridge {
               };
               steps.push(step);
               if (callId) {
-                activeToolCalls.set(callId, { step, ...(detail !== undefined ? { command: detail } : {}) });
+                activeToolCalls.set(callId, {
+                  step,
+                  ...(detail !== undefined ? { command: detail } : {}),
+                  ...(toolName ? { toolName } : {}),
+                  rawArgs: event.data.arguments,
+                });
               }
               emitTrace(activeToolCalls.size === 1, toolName || 'tool');
             }
@@ -2167,7 +2473,7 @@ export class DshAgentWakeBridge {
       if (registry && typeof registry.resolveByPath === 'function') {
         const ws = await registry.resolveByPath(cwd);
         if (ws && typeof ws.attachSession === 'function') {
-          await ws.attachSession(newSessionId);
+          await ws.attachSession(brandString<SessionId>(newSessionId));
         }
       }
     } catch (err) {

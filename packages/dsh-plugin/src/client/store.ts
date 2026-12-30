@@ -7,6 +7,7 @@ import type {
   FleetSnapshot,
   ForkRoomToLocalResult,
   GuestAgentPolicy,
+  HomeWorkspaceStatus,
   JoinLanRoomResponse,
   MaintenanceAuditRecord,
   MatchedPeer,
@@ -20,6 +21,7 @@ import type {
   PlaybookListResult,
   ProjectRecord,
   PublicNodeInfo,
+  ReadBoardMessagesResult,
   Room,
   RoomAttachment,
   RoomInviteRecord,
@@ -31,6 +33,7 @@ import type {
   TailAgentStateSnapshot,
   TailnetMatchResponse,
   TaskDetail,
+  TaskInspectResult,
   TaskMode,
   TaskPlanStepStatus,
   TaskRecord,
@@ -73,6 +76,8 @@ export interface TailAgentClientState {
   readonly selectedRoomId: string | null;
   readonly selectedTaskIdByRoom: Readonly<Record<string, string | null>>;
   readonly taskDetailById: Readonly<Record<string, TaskDetail>>;
+  readonly taskPoolInspectById: Readonly<Record<string, TaskInspectResult>>;
+  readonly boardTranscriptById: Readonly<Record<string, ReadBoardMessagesResult>>;
   readonly playbooks: PlaybookListResult | null;
   readonly playbookDetailByName: Readonly<Record<string, PlaybookDetail>>;
   readonly playbookUsage: Readonly<Record<string, number>>;
@@ -250,6 +255,8 @@ export class TailAgentClientStore {
     selectedRoomId: null,
     selectedTaskIdByRoom: {},
     taskDetailById: {},
+    taskPoolInspectById: {},
+    boardTranscriptById: {},
     playbooks: null,
     playbookDetailByName: {},
     playbookUsage: readJsonRecord(PLAYBOOK_USAGE_STORAGE_KEY),
@@ -449,11 +456,17 @@ export class TailAgentClientStore {
         if (this.disposed) return;
 
         const prev = this.state.getSnapshot();
+        const nonEphemeralRooms = snapshot.rooms.filter((r) => r.roomKind !== 'ephemeral');
+        const primaryRoomId = snapshot.primaryRoomId
+          ?? nonEphemeralRooms.find((r) => r.roomKind === 'primary')?.roomId
+          ?? nonEphemeralRooms[0]?.roomId
+          ?? snapshot.rooms[0]?.roomId
+          ?? null;
         const selectedStillExists = prev.selectedRoomId !== null &&
-          snapshot.rooms.some((r) => r.roomId === prev.selectedRoomId);
+          nonEphemeralRooms.some((r) => r.roomId === prev.selectedRoomId);
         const selectedRoomId = selectedStillExists
           ? prev.selectedRoomId
-          : (snapshot.rooms[0]?.roomId ?? null);
+          : primaryRoomId;
 
         // Initialize baseline read seq for rooms we've never seen before so initial load has no phantom unreads.
         const nextLastRead = { ...prev.lastReadSeqByRoom };
@@ -584,6 +597,34 @@ export class TailAgentClientStore {
       case 'room.closed':
         void this.refresh();
         return;
+
+      case 'room.deleted': {
+        this.loadedRooms.delete(event.roomId);
+        if (snap) {
+          const remainingRooms = snap.rooms.filter((r) => r.roomId !== event.roomId);
+          const nextSelected = prev.selectedRoomId === event.roomId
+            ? (remainingRooms[0]?.roomId ?? null)
+            : prev.selectedRoomId;
+          const nextMessages = { ...prev.messagesByRoom };
+          delete nextMessages[event.roomId];
+          const nextStatuses = { ...prev.agentStatusesByRoom };
+          delete nextStatuses[event.roomId];
+          const nextSelectedTasks = { ...prev.selectedTaskIdByRoom };
+          delete nextSelectedTasks[event.roomId];
+          this.patch({
+            snapshot: { ...snap, rooms: remainingRooms },
+            selectedRoomId: nextSelected,
+            messagesByRoom: nextMessages,
+            agentStatusesByRoom: nextStatuses,
+            selectedTaskIdByRoom: nextSelectedTasks,
+          });
+          if (nextSelected && !this.loadedRooms.has(nextSelected)) {
+            void this.loadMessages(nextSelected);
+          }
+        }
+        void this.refresh({ reloadActiveMessages: true });
+        return;
+      }
 
       case 'room.context_updated':
         if (snap) {
@@ -865,6 +906,56 @@ export class TailAgentClientStore {
         }
         return;
 
+      case 'home_workspace.changed':
+        if (snap) {
+          this.patch({
+            snapshot: { ...snap, homeWorkspace: event.homeWorkspace },
+          });
+        }
+        return;
+
+      case 'board.updated':
+        if (snap) {
+          const existingBoards = snap.ephemeralBoards ?? [];
+          const nextBoards = [
+            event.board,
+            ...existingBoards.filter((b) => b.roomId !== event.board.roomId),
+          ].sort((a, b) => b.updatedAt - a.updatedAt);
+          this.patch({
+            snapshot: { ...snap, ephemeralBoards: nextBoards },
+          });
+        }
+        return;
+
+      case 'board.closed':
+        if (snap) {
+          const nextBoards = (snap.ephemeralBoards ?? []).map((b) =>
+            b.roomId === event.roomId
+              ? { ...b, boardState: 'archived' as const, closedAt: event.closedAt, closeSummary: event.summary }
+              : b,
+          );
+          this.patch({
+            snapshot: { ...snap, ephemeralBoards: nextBoards },
+          });
+        }
+        return;
+
+      case 'task_pool.updated':
+        if (snap) {
+          this.patch({
+            snapshot: {
+              ...snap,
+              localTaskPool: event.entries,
+              remoteTaskProjections: event.remoteProjections,
+              homeWorkspace: {
+                ...snap.homeWorkspace,
+                localTaskCount: event.entries.length,
+              },
+            },
+          });
+        }
+        return;
+
       case 'fleet.updated':
         this.patch({ fleet: event.fleet });
         return;
@@ -1088,6 +1179,20 @@ export class TailAgentClientStore {
     const room = await rpcCall('closeRoom', { roomId, reason }, this.abort.signal);
     await this.refresh({ reloadActiveMessages: true });
     return room;
+  };
+
+  deleteRoom = async (roomId: string, reason = 'owner-deleted'): Promise<{ readonly ok: true; readonly roomId: string }> => {
+    const res = await rpcCall('deleteRoom', { roomId, reason }, this.abort.signal);
+    this.loadedRooms.delete(roomId);
+    await this.refresh({ reloadActiveMessages: true });
+    return res;
+  };
+
+  leaveRoom = async (roomId: string): Promise<{ readonly ok: true; readonly roomId: string }> => {
+    const res = await rpcCall('leaveRoom', { roomId }, this.abort.signal);
+    this.loadedRooms.delete(roomId);
+    await this.refresh({ reloadActiveMessages: true });
+    return res;
   };
 
   stopAgentTurn = async (roomId: string, agentMemberId?: string): Promise<{ readonly ok: true; readonly stopped: boolean }> => {
@@ -1402,6 +1507,32 @@ export class TailAgentClientStore {
     return settings;
   };
 
+  setHomeWorkspace = async (input: { readonly path?: string; readonly resetDefault?: boolean }): Promise<HomeWorkspaceStatus> => {
+    const homeWorkspace = await rpcCall('setHomeWorkspace', input, this.abort.signal);
+    const snap = this.state.getSnapshot().snapshot;
+    if (snap) {
+      this.patch({ snapshot: { ...snap, homeWorkspace } });
+    }
+    void this.refresh();
+    return homeWorkspace;
+  };
+
+  updateHomeWorkspacePolicy = async (policy: {
+    readonly autoApproveBoundWorkspaceFiles?: boolean;
+    readonly syncHomeWorkspaceToDshSidebar?: boolean;
+  }): Promise<HomeWorkspaceStatus> => {
+    const homeWorkspace = await rpcCall(
+      'updateHomeWorkspacePolicy',
+      policy,
+      this.abort.signal,
+    );
+    const snap = this.state.getSnapshot().snapshot;
+    if (snap) {
+      this.patch({ snapshot: { ...snap, homeWorkspace } });
+    }
+    return homeWorkspace;
+  };
+
   dispatchTaskRemote = async (input: {
     readonly taskId: string;
     readonly targetPeerId: string;
@@ -1511,5 +1642,38 @@ export class TailAgentClientStore {
 
   forkRoomToLocal = async (roomId: string): Promise<ForkRoomToLocalResult> => {
     return rpcCall('tailagent.room.forkToLocal', { roomId }, this.abort.signal);
+  };
+
+  inspectEphemeralBoard = async (roomId: string, sinceSeq = 0, limit = 50): Promise<ReadBoardMessagesResult> => {
+    const result = await rpcCall('inspectEphemeralBoard', { roomId, sinceSeq, limit }, this.abort.signal);
+    const prev = this.state.getSnapshot();
+    this.patch({
+      boardTranscriptById: {
+        ...prev.boardTranscriptById,
+        [roomId]: result,
+      },
+    });
+    return result;
+  };
+
+  forceCloseEphemeralBoard = async (roomId: string, summary?: string): Promise<void> => {
+    await rpcCall(
+      'forceCloseEphemeralBoard',
+      { roomId, ...(summary ? { summary } : {}), postToPrimary: true },
+      this.abort.signal,
+    );
+    await this.refresh();
+  };
+
+  inspectTaskPoolEntry = async (taskId: string): Promise<TaskInspectResult> => {
+    const result = await rpcCall('inspectTaskPoolEntry', { taskId }, this.abort.signal);
+    const prev = this.state.getSnapshot();
+    this.patch({
+      taskPoolInspectById: {
+        ...prev.taskPoolInspectById,
+        [taskId]: result,
+      },
+    });
+    return result;
   };
 }

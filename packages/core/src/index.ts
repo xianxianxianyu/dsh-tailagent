@@ -1,5 +1,6 @@
 export * from './types.ts';
 export * from './identity.ts';
+export * from './home-workspace.ts';
 export * from './blobs.ts';
 export * from './storage.ts';
 export * from './protocol.ts';
@@ -7,6 +8,8 @@ export * from './pairing.ts';
 export * from './transport.ts';
 export * from './router.ts';
 export * from './rooms.ts';
+export * from './swarm-boards.ts';
+export * from './task-pool.ts';
 export * from './discovery/mdns.ts';
 export * from './discovery/tailscale.ts';
 export * from './workspace-store.ts';

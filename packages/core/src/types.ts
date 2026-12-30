@@ -1021,6 +1021,13 @@ export interface DismatchTombstone {
   readonly reason: string;
 }
 
+export interface RoomTombstone {
+  readonly roomId: RoomId;
+  readonly deletedByPeerId: PeerId;
+  readonly deletedAt: number;
+  readonly reason: string | null;
+}
+
 export interface PairingCodeRecord {
   readonly code: string;
   readonly createdAt: number;
@@ -1047,15 +1054,23 @@ export interface RoomMember {
 
 export type SenderKind = 'human' | 'agent' | 'system';
 
+export type RoomAttachmentKind = 'image' | 'video' | 'audio' | 'file';
+
+export function isRoomAttachmentKind(value: unknown): value is RoomAttachmentKind {
+  return value === 'image' || value === 'video' || value === 'audio' || value === 'file';
+}
+
 export interface RoomAttachment {
   readonly attachmentId: string;
   readonly sha256: string;
   readonly name: string;
   readonly mimeType: string;
+  readonly kind?: RoomAttachmentKind;
   readonly sizeBytes: number;
   readonly originPeerId: PeerId;
   readonly width?: number;
   readonly height?: number;
+  readonly durationSec?: number;
 }
 
 export interface RoomMessage {
@@ -1078,6 +1093,93 @@ export interface RoomMessage {
   readonly attachments?: readonly RoomAttachment[];
 }
 
+export type RoomKind = 'primary' | 'ephemeral' | 'legacy';
+
+export function isRoomKind(value: unknown): value is RoomKind {
+  return value === 'primary' || value === 'ephemeral' || value === 'legacy';
+}
+
+export type BoardState = 'open' | 'draining' | 'archived' | 'closed';
+
+export function isBoardState(value: unknown): value is BoardState {
+  return value === 'open' || value === 'draining' || value === 'archived' || value === 'closed';
+}
+
+export interface BoardCallStackFrame {
+  readonly peerId: PeerId;
+  readonly taskRef?: string;
+  readonly boardRoomId?: RoomId;
+}
+
+export type LocalTaskLeaseState = 'idle' | 'busy' | 'stale' | 'closed';
+
+export function isLocalTaskLeaseState(value: unknown): value is LocalTaskLeaseState {
+  return value === 'idle' || value === 'busy' || value === 'stale' || value === 'closed';
+}
+
+export type LocalTaskRunnerKind = 'agy-dir' | 'dsh-side';
+
+export function isLocalTaskRunnerKind(value: unknown): value is LocalTaskRunnerKind {
+  return value === 'agy-dir' || value === 'dsh-side';
+}
+
+export type LocalTaskRunMode = 'read' | 'write' | 'blind-review';
+
+export function isLocalTaskRunMode(value: unknown): value is LocalTaskRunMode {
+  return value === 'read' || value === 'write' || value === 'blind-review';
+}
+
+export type LocalTaskReuseDecision =
+  | 'reused_warm'
+  | 'rotated_turn_cap'
+  | 'rotated_head_drift'
+  | 'rotated_stale'
+  | 'forced_fresh_blind_review'
+  | 'fresh';
+
+export interface LocalTaskWorkSession {
+  readonly runner: LocalTaskRunnerKind;
+  readonly externalSessionId: string;
+  readonly baseCommitSha: string | null;
+  readonly turnCount: number;
+  readonly leaseState: LocalTaskLeaseState;
+  readonly lastActiveAt: number;
+}
+
+export interface LocalTaskPoolEntry {
+  readonly taskId: string;
+  readonly title: string;
+  readonly workDir: string;
+  readonly branch: string | null;
+  readonly mode: LocalTaskRunMode;
+  readonly ownerPeerId: PeerId;
+  readonly ownerHandle?: string;
+  readonly ownerDisplayName?: string;
+  readonly workSession: LocalTaskWorkSession;
+  readonly boardRoomIds: readonly RoomId[];
+  readonly planSteps: readonly TaskPlanStep[];
+  readonly lastSummary: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface TaskPoolProjection {
+  readonly taskId: string;
+  readonly ownerPeerId: PeerId;
+  readonly ownerHandle: string;
+  readonly ownerDisplayName: string;
+  readonly title: string;
+  readonly projectLabel: string;
+  readonly branch: string | null;
+  readonly mode: LocalTaskRunMode;
+  readonly leaseState: LocalTaskLeaseState;
+  readonly turnCount: number;
+  readonly boardRoomIds: readonly RoomId[];
+  readonly planSteps: readonly TaskPlanStep[];
+  readonly lastSummary: string;
+  readonly updatedAt: number;
+}
+
 export interface Room {
   readonly roomId: RoomId;
   readonly name: string;
@@ -1090,6 +1192,16 @@ export interface Room {
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly members: readonly RoomMember[];
+  readonly canManage?: boolean;
+  readonly roomKind?: RoomKind;
+  readonly initiatorPeerId?: PeerId | null;
+  readonly boardState?: BoardState;
+  readonly expiresAt?: number | null;
+  readonly parentTaskRef?: string | null;
+  readonly traceId?: string | null;
+  readonly callDepth?: number;
+  readonly callStack?: readonly BoardCallStackFrame[];
+  readonly closeSummary?: string | null;
 }
 
 export interface AgentWakeRequest {
@@ -1272,12 +1384,39 @@ export interface AgentStatusEvent {
   readonly trace?: AgentExecutionTrace;
 }
 
+export interface HomeWorkspaceStatus {
+  readonly path: string;
+  readonly defaultPath: string;
+  readonly isDefault: boolean;
+  readonly exists: boolean;
+  readonly agentsMdBytes: number;
+  readonly nodeMemoryBytes: number;
+  readonly roomMemoryCount: number;
+  readonly skillCount: number;
+  readonly localTaskCount: number;
+  readonly scratchPath: string;
+  readonly autoApproveBoundWorkspaceFiles: boolean;
+  readonly syncHomeWorkspaceToDshSidebar: boolean;
+  readonly dshSidebarWorkspaceId: string | null;
+}
+
+export interface HomeWorkspaceMemorySnapshot {
+  readonly homeWorkspacePath: string;
+  readonly agentsMd: string | null;
+  readonly nodeMemoryMd: string | null;
+  readonly roomMemoryMd: string | null;
+  readonly skillsIndex: readonly { readonly name: string; readonly summary: string }[];
+  readonly artifacts: readonly string[];
+  readonly renderedMarkdown: string;
+}
+
 export type RoomWakeRotationReason =
   | 'initial'
   | 'manual_reset'
   | 'idle_rotate'
   | 'token_budget'
-  | 'lock_conflict_heal';
+  | 'lock_conflict_heal'
+  | 'home_workspace_changed';
 
 export interface RoomWakeEpochRecord {
   readonly roomId: RoomId;
@@ -1289,6 +1428,7 @@ export interface RoomWakeEpochRecord {
   readonly surfaceTokens: number;
   readonly summary: string | null;
   readonly rotationReason: RoomWakeRotationReason | string | null;
+  readonly frozenMemoryMd?: string | null;
 }
 
 export function formatRoomWakeSessionId(roomId: RoomId, epoch: number): string {
@@ -1306,6 +1446,13 @@ export type TailAgentEvent =
   | { readonly type: 'pairing.code'; readonly codes: readonly PairingCodeRecord[] }
   | { readonly type: 'room.updated'; readonly room: Room }
   | { readonly type: 'room.closed'; readonly roomId: RoomId; readonly reason: string }
+  | {
+      readonly type: 'room.deleted';
+      readonly roomId: RoomId;
+      readonly deletedByPeerId: PeerId;
+      readonly deletedAt: number;
+      readonly reason: string;
+    }
   | { readonly type: 'room.context_updated'; readonly roomId: RoomId; readonly context: RoomWakeEpochRecord }
   | { readonly type: 'room.message'; readonly message: RoomMessage }
   | { readonly type: 'room.circuit_breaker'; readonly roomId: RoomId; readonly chainId: ChainId; readonly hop: number; readonly maxHops: number }
@@ -1323,6 +1470,14 @@ export type TailAgentEvent =
   | { readonly type: 'task.updated'; readonly roomId: RoomId; readonly task: TaskRecord; readonly latestRevision?: TaskRevisionRecord }
   | { readonly type: 'hand_session.updated'; readonly session: HandSessionRecord }
   | { readonly type: 'settings.updated'; readonly settings: NodeAgentSettings }
+  | { readonly type: 'home_workspace.changed'; readonly homeWorkspace: HomeWorkspaceStatus }
+  | { readonly type: 'board.updated'; readonly board: Room }
+  | { readonly type: 'board.closed'; readonly roomId: RoomId; readonly summary: string; readonly closedAt: number }
+  | {
+      readonly type: 'task_pool.updated';
+      readonly entries: readonly LocalTaskPoolEntry[];
+      readonly remoteProjections: readonly TaskPoolProjection[];
+    }
   | { readonly type: 'fleet.updated'; readonly fleet: FleetSnapshot }
   | { readonly type: 'maintenance.updated'; readonly audits: readonly MaintenanceAuditRecord[] };
 
@@ -1347,7 +1502,12 @@ export interface TailAgentStateSnapshot {
   readonly roomGuests: readonly RoomGrantRecord[];
   readonly agentStatuses: readonly AgentStatusEvent[];
   readonly rooms: readonly Room[];
+  readonly primaryRoomId: RoomId | null;
+  readonly ephemeralBoards: readonly Room[];
+  readonly localTaskPool: readonly LocalTaskPoolEntry[];
+  readonly remoteTaskProjections: readonly TaskPoolProjection[];
   readonly roomWakeEpochs: Readonly<Record<string, RoomWakeEpochRecord>>;
+  readonly homeWorkspace: HomeWorkspaceStatus;
   readonly nodeSettings: NodeAgentSettings;
   readonly projects: readonly ProjectRecord[];
   readonly workspaces: readonly WorkspaceRecord[];
@@ -1362,6 +1522,8 @@ export interface TailAgentStateSnapshot {
 export interface TailAgentNodeConfig {
   readonly dataDir: string;
   readonly dbPath?: string;
+  readonly homeWorkspacePath?: string;
+  readonly autoCreatePrimaryRoom?: boolean;
   readonly displayName?: string;
   readonly agentHandle?: string;
   readonly pluginVersion?: string;

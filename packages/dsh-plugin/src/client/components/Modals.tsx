@@ -924,6 +924,66 @@ export function CloseRoomModal({
   );
 }
 
+export function RemoveRoomModal({
+  room,
+  canManage,
+  t,
+  onClose,
+  onConfirm,
+}: {
+  readonly room: Room | null;
+  readonly canManage: boolean;
+  readonly t: TFn;
+  readonly onClose: () => void;
+  readonly onConfirm: (room: Room, canManage: boolean) => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+
+  const handleConfirm = async () => {
+    if (!room) return;
+    setBusy(true);
+    try {
+      await onConfirm(room, canManage);
+      onClose();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={room !== null}
+      onClose={onClose}
+      tone="warning"
+      title={
+        room
+          ? formatTemplate(
+              t(canManage ? 'modal.deleteRoom.title' : 'modal.leaveRoom.title'),
+              { room: room.name },
+            )
+          : ''
+      }
+      description={t(canManage ? 'modal.deleteRoom.desc' : 'modal.leaveRoom.desc')}
+      closeLabel={t('common.close')}
+      footer={(
+        <>
+          <Button variant="ghost" size="sm" onClick={onClose}>{t('common.cancel')}</Button>
+          <Button
+            variant="primary"
+            size="sm"
+            className="ta-btn-danger"
+            data-testid={canManage ? 'ta-confirm-delete-room-btn' : 'ta-confirm-leave-room-btn'}
+            disabled={busy}
+            onClick={() => void handleConfirm()}
+          >
+            {t(canManage ? 'modal.deleteRoom.confirm' : 'modal.leaveRoom.confirm')}
+          </Button>
+        </>
+      )}
+    />
+  );
+}
+
 export function PairingModal({
   open,
   initialTab,

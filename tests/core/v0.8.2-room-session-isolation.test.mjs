@@ -526,10 +526,10 @@ test('v0.8.2 idle dispose, closeRoom/dismatchPeer disposal, cwd alignment, auto-
     assert.match(prompts[1], /Local session epoch e2/);
     assert.match(prompts[1], /auto-rotated on token budget/);
 
-    // Bind a second workspace -> next session cwd falls back to process.cwd().
+    // Bind a second workspace -> next session cwd falls back to TailAgent Home Workspace (never $HOME / process.cwd()).
     await node.bindWorkspaceToRoom({ roomId: room.roomId, path: wsDir2 });
 
-    // Turn 3: idle gap > 5_000ms -> auto-rotates to e3 and uses process.cwd()!
+    // Turn 3: idle gap > 5_000ms -> auto-rotates to e3 and uses Home Workspace!
     clock += 10_000;
     const t3 = await node.sendHumanMessage(room.roomId, '@alpha after idle');
     await bridge.handleWake({
@@ -544,7 +544,7 @@ test('v0.8.2 idle dispose, closeRoom/dismatchPeer disposal, cwd alignment, auto-
     });
     assert.equal(node.getRoomWakeEpoch(room.roomId).epoch, 3);
     assert.equal(node.getRoomWakeEpoch(room.roomId).rotationReason, 'idle_rotate');
-    assert.equal(fake.createCalls.at(-1).meta.cwd, process.cwd());
+    assert.equal(fake.createCalls.at(-1).meta.cwd, node.getHomeWorkspacePath());
 
     // Manual reset emits room.context_updated, disposes handle, preserves all room messages!
     const msgCountBefore = node.getRoomMessages(room.roomId).length;

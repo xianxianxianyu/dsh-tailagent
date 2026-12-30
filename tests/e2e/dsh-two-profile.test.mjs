@@ -1339,6 +1339,158 @@ function isSessionLockHeld(sessionDir) {
     const msgsAfterReset = (await nodeB.rpc('roomMessages', { roomId })).json.data.length;
     assert.equal(msgsAfterReset, msgsBeforeReset, 'resetContext must preserve all room messages');
 
+    // 9g. v0.8.3 E2E: Home Workspace auto-initialization, DSH left-sidebar registration,
+    // zero leaked side sessions in TailAgent sidebar workspace, forked local session grouping, and safe switching.
+    const readDshWorkspaces = (dshHomeDir) => {
+      const wsJsonPath = join(dshHomeDir, 'storages', 'workspace.json');
+      assert.equal(existsSync(wsJsonPath), true, `Expected DSH workspace storage at ${wsJsonPath}`);
+      const parsed = JSON.parse(readFileSync(wsJsonPath, 'utf8'));
+      const workspaces = parsed?.tables?.workspaces ?? {};
+      const environments = parsed?.tables?.environments ?? {};
+      return Object.entries(workspaces).map(([id, rec]) => {
+        const envPath = rec?.defaultEnvironmentId
+          ? environments[rec.defaultEnvironmentId]?.resources?.find((r) => r?.kind === 'dir')?.path
+          : undefined;
+        return {
+          id,
+          title: rec?.title,
+          path: rec?.path ?? envPath ?? null,
+          sessionIds: Array.isArray(rec?.sessionIds) ? rec.sessionIds : [],
+        };
+      });
+    };
+
+    for (const [label, node, dataDir, dshHomeDir] of [
+      ['nodeA', nodeA, dataA, homeA],
+      ['nodeB', nodeB, dataB, homeB],
+    ]) {
+      const defaultHwDir = realpathSync(join(dataDir, 'workspace'));
+      assert.equal(existsSync(join(defaultHwDir, 'AGENTS.md')), true, `${label}: AGENTS.md auto-initialized`);
+      assert.equal(existsSync(join(defaultHwDir, 'memory', 'node.md')), true, `${label}: memory/node.md auto-initialized`);
+      assert.equal(existsSync(join(defaultHwDir, 'memory', 'rooms')), true, `${label}: memory/rooms/ auto-initialized`);
+      assert.equal(existsSync(join(defaultHwDir, 'skills')), true, `${label}: skills/ auto-initialized`);
+      assert.equal(existsSync(join(defaultHwDir, 'scratch')), true, `${label}: scratch/ auto-initialized`);
+
+      await waitFor(async () => {
+        const st = await node.rpc('state');
+        return Boolean(st.json?.data?.homeWorkspace?.dshSidebarWorkspaceId);
+      }, `${label} DSH sidebar workspace registered`, 8000);
+
+      const stateRes = await node.rpc('state');
+      assert.equal(stateRes.status, 200);
+      assert.equal(stateRes.json.data.homeWorkspace.isDefault, true);
+      assert.equal(stateRes.json.data.homeWorkspace.exists, true);
+      assert.equal(stateRes.json.data.homeWorkspace.autoApproveBoundWorkspaceFiles, true);
+      assert.equal(stateRes.json.data.homeWorkspace.syncHomeWorkspaceToDshSidebar, true);
+      assert.ok(stateRes.json.data.homeWorkspace.dshSidebarWorkspaceId, `${label}: expected dshSidebarWorkspaceId`);
+
+      // Verify real DSH storages/workspace.json contains the TailAgent workspace folder pointing to homeWorkspacePath,
+      // and contains ZERO leaked origin='side' wake sessions (tailagent-*-eN).
+      const dshWorkspaces = readDshWorkspaces(dshHomeDir);
+      const taWs = dshWorkspaces.find((w) => w.path === defaultHwDir);
+      assert.ok(taWs, `${label}: expected TailAgent workspace for ${defaultHwDir} in storages/workspace.json`);
+      assert.equal(taWs.title, 'TailAgent');
+      for (const sid of taWs.sessionIds) {
+        assert.equal(
+          String(sid).startsWith('tailagent-'),
+          false,
+          `${label}: internal side session ${sid} must NEVER appear in TailAgent sidebar workspace`,
+        );
+      }
+      if (label === 'nodeB') {
+        assert.ok(
+          taWs.sessionIds.includes(forked.sessionId),
+          `Expected forked local session ${forked.sessionId} to group inside TailAgent sidebar workspace, got: ${JSON.stringify(taWs.sessionIds)}`,
+        );
+      }
+    }
+
+    // Switching nodeB Home Workspace registers the new directory as TailAgent and preserves the previous
+    // sidebar workspace because it already holds the forked local session!
+    const customHwDir = join(sandbox, 'custom-home-workspace-e2e');
+    const switchHwRes = await nodeB.rpc('setHomeWorkspace', { path: customHwDir });
+    assert.equal(switchHwRes.status, 200, `setHomeWorkspace failed: ${switchHwRes.text}`);
+    assert.equal(switchHwRes.json.ok, true);
+    assert.equal(switchHwRes.json.data.isDefault, false);
+    assert.ok(switchHwRes.json.data.dshSidebarWorkspaceId);
+    assert.equal(existsSync(join(customHwDir, 'AGENTS.md')), true);
+    assert.equal(existsSync(join(customHwDir, 'memory', 'node.md')), true);
+
+    const wsAfterSwitch = readDshWorkspaces(homeB);
+    const customWsEntry = wsAfterSwitch.find((w) => w.path === realpathSync(customHwDir));
+    const origWsEntry = wsAfterSwitch.find((w) => w.path === realpathSync(join(dataB, 'workspace')));
+    assert.ok(customWsEntry && customWsEntry.title === 'TailAgent', 'Custom Home Workspace registered as TailAgent');
+    assert.ok(origWsEntry && origWsEntry.sessionIds.includes(forked.sessionId), 'Previous non-empty sidebar workspace preserved');
+
+    // Toggling sync OFF removes the empty custom sidebar entry while keeping the non-empty original workspace intact.
+    const syncOffRes = await nodeB.rpc('updateHomeWorkspacePolicy', { syncHomeWorkspaceToDshSidebar: false });
+    assert.equal(syncOffRes.status, 200);
+    assert.equal(syncOffRes.json.data.syncHomeWorkspaceToDshSidebar, false);
+    const wsAfterOff = readDshWorkspaces(homeB);
+    assert.equal(wsAfterOff.some((w) => w.path === realpathSync(customHwDir)), false, 'Empty custom sidebar workspace removed on toggle OFF');
+    assert.ok(wsAfterOff.some((w) => w.path === realpathSync(join(dataB, 'workspace'))), 'Non-empty workspace preserved on toggle OFF');
+
+    const syncOnRes = await nodeB.rpc('updateHomeWorkspacePolicy', { syncHomeWorkspaceToDshSidebar: true });
+    assert.equal(syncOnRes.status, 200);
+    assert.equal(syncOnRes.json.data.syncHomeWorkspaceToDshSidebar, true);
+    assert.ok(readDshWorkspaces(homeB).some((w) => w.path === realpathSync(customHwDir)), 'Toggling ON re-registers custom Home Workspace');
+
+    const resetHwRes = await nodeB.rpc('setHomeWorkspace', { resetDefault: true });
+    assert.equal(resetHwRes.status, 200);
+    assert.equal(resetHwRes.json.data.isDefault, true);
+
+    // 9h. v0.8.3 E2E: Primary Personal Chat default-local wake (no @mention) + @remote selective wake + Ephemeral Board RPCs!
+    const stateBeforePrimary = await nodeA.rpc('state');
+    assert.equal(stateBeforePrimary.status, 200);
+    const primaryRoomIdA = stateBeforePrimary.json.data.primaryRoomId;
+    assert.ok(primaryRoomIdA && primaryRoomIdA.startsWith('rm_primary_'), `Expected primaryRoomId on nodeA, got ${primaryRoomIdA}`);
+    // Invite nodeB into nodeA's Primary Personal Chat (LAN-matched peers in E2E) to verify default-local vs @remote routing.
+    const invitePrimaryRes = await nodeA.rpc('inviteRoomPeers', { roomId: primaryRoomIdA, peerIds: [peerIdB] });
+    assert.equal(invitePrimaryRes.status, 200);
+    await waitFor(async () => {
+      const stB = await nodeB.rpc('state');
+      return Boolean(stB.json?.data?.rooms?.some((r) => r.roomId === primaryRoomIdA && r.members.length >= 2));
+    }, 'nodeB joined Primary Personal Chat', 8000);
+
+    const logCountABefore = readJsonLines(mockLogA).length;
+    const logCountBBefore = readJsonLines(mockLogB).length;
+    // Prompt WITHOUT @mention on nodeA -> default-wakes nodeA's own agent (0 wakes on nodeB)!
+    const primaryLocalRes = await nodeA.rpc('sendMessage', {
+      roomId: primaryRoomIdA,
+      content: 'Primary personal chat default local prompt without mention',
+    });
+    assert.equal(primaryLocalRes.status, 200);
+    await waitFor(
+      () => readJsonLines(mockLogA).length > logCountABefore,
+      'Primary Chat default-local wake fired on nodeA',
+      10_000,
+    );
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(readJsonLines(mockLogB).length, logCountBBefore, 'nodeB must not wake on nodeA default-local prompt');
+
+    // Prompt WITH @node-b on nodeA -> wakes nodeB ONLY!
+    const logCountAAfterLocal = readJsonLines(mockLogA).length;
+    const primaryRemoteRes = await nodeA.rpc('sendMessage', {
+      roomId: primaryRoomIdA,
+      content: '@node-b handle remote swarm request',
+    });
+    assert.equal(primaryRemoteRes.status, 200);
+    await waitFor(
+      () => readJsonLines(mockLogB).length > logCountBBefore,
+      'Primary Chat @node-b selective wake fired on nodeB',
+      10_000,
+    );
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(readJsonLines(mockLogA).length, logCountAAfterLocal, 'nodeA must not re-wake on @node-b prompt');
+
+    // Verify new swarm inspection RPCs return 200 cleanly.
+    const boardsRes = await nodeA.rpc('listEphemeralBoards', {});
+    assert.equal(boardsRes.status, 200);
+    assert.ok(Array.isArray(boardsRes.json.data));
+    const poolRes = await nodeA.rpc('listLocalTaskPool', {});
+    assert.equal(poolRes.status, 200);
+    assert.ok(Array.isArray(poolRes.json.data.entries));
+
     sseAbort.abort();
     await sseLoop;
     sseAbort = null;

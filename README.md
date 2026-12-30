@@ -33,6 +33,11 @@
   - **Native `origin: 'side'` sidebar isolation & `DshHandRunner` leak fix**: Both Mouth wake sessions (`tailagent-${roomId}-e${epoch}`) and in-process `DshHandRunner` sessions pass `origin: 'side'` on creation so internal room/hand sessions stay hidden from DSH Desktop/Web sidebar and search. `DshHandRunner` now always awaits `handle.dispose()` in `finally` to prevent multi-turn write-lock leaks.
   - **Rotatable Epoch sessions, lock self-healing & one-way local fork**: Adds idempotent SQLite `room_wake_epochs` table, replaces blind `resume()` → `create()` fallback with strict error discrimination (`SessionPersistenceNotFoundError` creates target epoch; `SessionAlreadyOwnedError` self-heals to `e+1` with SQLite context backfill; other errors rethrow verbatim), disposes idle wake handles after 15 minutes (and immediately on `closeRoom`/`dismatchPeer`), auto-rotates epochs on 4h idle gap or 120k token watermark, aligns `meta.cwd` when a room binds a single local workspace, adds manual `/reset` (`tailagent.room.resetContext`) preserving room history, and exposes one-way non-`side` `tailagent.room.forkToLocal` with zero lingering TailAgent write lock.
   - **Muse/Dot right-only floating workspace UI**: Removes the top sub-nav bar, refresh button, fleet status pill, and TailAgent left sidebar completely (eliminating double sidebars). Pairs a calm centered `800px` chat column (`# room-name` + whisper-quiet `···` Local Context popover) with a single right floating tag column: Row 1 (`+` invite & overlapping member avatars top-aligned with `⚙` Settings), Row 2 compact floating **Rooms** card (`join LAN` + `create room`), and Row 3+ stacked **Task Progress** cards. Folds **Devices & Fleet** and **Room Workspaces** binding cleanly into **Settings**, with a responsive `<= 900px` slide-over drawer.
+- **Personal Swarm Architecture, Loadable Home Workspace, Optical Composer & Media Range Streaming (`v0.8.3`)**:
+  - **Personal Swarm Architecture & Room-less Muse/Dot UI**: Replaces manual multi-room juggling with a deterministic **Single Primary Personal Chat** (`rm_primary_*`) featuring default-local agent routing when no `@mention` is present and selective `@peer` remote routing (preserving `H2H = 0 tokens` on legacy rooms). Adds **4 hard-guarded Ephemeral Message Board primitives** (`create/post/read/close` with `callDepth < 3`, cycle detection, active cap `<= 5`, `ERR_TASKS_IN_FLIGHT`, and TTL auto-archive) and **3 decoupled symmetric Local Task Pool primitives** (`task_lookup`, `task_run`, `task_inspect`) backed by `<home>/tasks/` + SQLite with warm `workSession` reuse, `WORK_SESSION_BUSY` lease protection, `HEAD` drift rotation, and forced-fresh `blind-review`. Removes the right floating Rooms switcher in favor of pure aggregated Task Pool cards opening a spacious **920px 2-column Linear / GitHub PR Task & Read-Only Board Inspector**.
+  - **Loadable TailAgent Home Workspace & DSH Left-Sidebar Sync**: Introduces a strict 3-layer boundary keeping machine-private state (`identity.json`, `tailagent.sqlite`, `blobs/`) separate from a switchable **TailAgent Home Workspace** (`AGENTS.md`, `skills/`, `memory/`, `tasks/`, `scratch/`). Freezes memory snapshots per Epoch for Prompt Cache stability, eliminates `$HOME` fallback `cwd`, auto-approves allowlisted file-only tools strictly inside same-account room `extraDirs` (never shell/bash or LAN guests), and auto-mounts the `TailAgent` folder once into DeepSeek's left workspace sidebar with zero leaked `origin: 'side'` sessions.
+  - **Deterministic Composer Optical Centering & HTTP 206 Media Accuracy**: Locks single-line composer controls (`[ + ]`, `<textarea>`, `[ 发送 ]`) to `H = 32px` (`0.0px` vertical center delta) with CJK IME composition safety and paste deduplication; adds server-side magic-byte MIME sniffing (`blobs.ts`, keeping SVG/HTML `attachment` + `nosniff`), HTTP `206 Partial Content` `Range` streaming on `/api/tailagent.blob`, and inline video/audio playback with graceful error fallback.
+  - **Same-Account Room Deletion & Anti-Resurrection Tombstones**: Adds `deleteRoom` (authorized across same-account devices, including already-closed rooms) and `leaveRoom` (for external/guest rooms) with atomic `room_tombstones` cleanup and anti-resurrection convergence bouncing `room.deleted` back to stale peers.
 
 ## Architecture
 
@@ -76,12 +81,12 @@ packages/dsh-plugin (dsh-tailagent)   # Dual-face dsh Cordis bundle wrapper (pub
 
 ## Install
 
-No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.8.2.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
+No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.8.3.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
 
 ### `dsh web` profile (Ubuntu Linux & macOS)
 
 ```sh
-dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.2/dsh-tailagent-0.8.2.tgz
+dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.3/dsh-tailagent-0.8.3.tgz
 ```
 
 Or using the helper script:
@@ -104,7 +109,7 @@ The `dsh` CLI intentionally reserves the `desktop` profile for the Electron app 
 2. Go to **Plugins** in the left sidebar → **Add plugin**.
 3. Paste the release tarball URL (or a local `.tgz` path):
    ```text
-   https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.2/dsh-tailagent-0.8.2.tgz
+   https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.3/dsh-tailagent-0.8.3.tgz
    ```
 4. Enable **TailAgent** — it appears immediately in the left sidebar next to Plugins and Tasks.
 
@@ -115,7 +120,7 @@ git clone https://github.com/xianxianxianyu/tailagent.git
 cd tailagent
 pnpm install
 pnpm run pack:plugin
-dsh plugin --profile web add ./dist/dsh-tailagent-0.8.2.tgz
+dsh plugin --profile web add ./dist/dsh-tailagent-0.8.3.tgz
 ```
 
 ## Open the In-App Chatroom
@@ -198,7 +203,7 @@ When `ctx.tools` is available, TailAgent registers 8 tools:
 
 ## Two-Node Verification (`mac-mini` ↔ `moyu`)
 
-1. Install `dsh-tailagent-0.8.2.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
+1. Install `dsh-tailagent-0.8.3.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
 2. Ensure TCP port `7420` (or your configured `TAILAGENT_PORT`) is reachable over Tailnet or LAN (`sudo ufw allow in on tailscale0 to any port 7420 proto tcp` if `ufw` is active on Ubuntu).
 3. Start `dsh` on both machines with distinct handles, e.g.:
    - Mac mini: `TAILAGENT_AGENT_HANDLE=mac-mini dsh web` (or launch Desktop)

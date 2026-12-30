@@ -1,16 +1,23 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { sanitizeTaskPlanSteps } from './plan-progress.ts';
 import { parseAgentExecutionTrace, parseRoomAttachments } from './protocol.ts';
 import { sanitizeStoredNodeSettings, WorkspaceTaskStore } from './workspace-store.ts';
 import {
   formatRoomWakeSessionId,
   formatTaShareLink,
   getMemberDevicePeerIds,
+  isBoardState,
   isGuestAgentPolicy,
   isInviteId,
+  isLocalTaskLeaseState,
+  isLocalTaskRunMode,
+  isLocalTaskRunnerKind,
   isPeerId,
   isRecord,
+  isRoomId,
+  isRoomKind,
   isSha256Hex,
   parseApprovalId,
   parseChainId,
@@ -26,11 +33,15 @@ import {
   type AgentWakeApprovalRecord,
   type AgentWakeApprovalStatus,
   type ApprovalId,
+  type BoardCallStackFrame,
+  type BoardState,
   type ChainId,
   type DismatchTombstone,
   type GuestAgentPolicy,
   type InviteId,
   type KnockId,
+  type LocalTaskPoolEntry,
+  type LocalTaskWorkSession,
   type MatchedPeer,
   type MemberId,
   type MemberKind,
@@ -44,10 +55,12 @@ import {
   type RoomGrantRole,
   type RoomId,
   type RoomInviteRecord,
+  type RoomKind,
   type RoomKnockRecord,
   type RoomKnockStatus,
   type RoomMember,
   type RoomMessage,
+  type RoomTombstone,
   type RoomWakeEpochRecord,
   type SenderKind,
   type TrustSource,
@@ -155,6 +168,16 @@ function rowToTombstone(row: unknown): DismatchTombstone {
     tailscaleNodeId: asNullableString(row.tailscale_node_id),
     dismatchedAt: asNumber(row.dismatched_at),
     reason: asString(row.reason),
+  };
+}
+
+function rowToRoomTombstone(row: unknown): RoomTombstone {
+  if (!isRecord(row)) throw new Error('Invalid room_tombstone row');
+  return {
+    roomId: parseRoomId(row.room_id),
+    deletedByPeerId: parsePeerId(row.deleted_by_peer_id),
+    deletedAt: asNumber(row.deleted_at),
+    reason: asNullableString(row.reason),
   };
 }
 
@@ -504,6 +527,13 @@ export class TailAgentStorage {
         updated_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS room_tombstones (
+        room_id TEXT PRIMARY KEY,
+        deleted_by_peer_id TEXT NOT NULL,
+        deleted_at INTEGER NOT NULL,
+        reason TEXT
+      );
+
       CREATE TABLE IF NOT EXISTS room_members (
         room_id TEXT NOT NULL,
         member_id TEXT NOT NULL,
@@ -813,10 +843,37 @@ export class TailAgentStorage {
       );
 
       CREATE INDEX IF NOT EXISTS idx_maintenance_audits_project_id ON maintenance_audits(project_id);
+
+      CREATE TABLE IF NOT EXISTS local_task_pool (
+        task_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        work_dir TEXT NOT NULL,
+        branch TEXT,
+        mode TEXT NOT NULL DEFAULT 'read',
+        owner_peer_id TEXT NOT NULL,
+        work_session_json TEXT NOT NULL,
+        board_room_ids_json TEXT NOT NULL DEFAULT '[]',
+        plan_steps_json TEXT NOT NULL DEFAULT '[]',
+        last_summary TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_local_task_pool_work_dir ON local_task_pool(work_dir);
+      CREATE INDEX IF NOT EXISTS idx_local_task_pool_updated_at ON local_task_pool(updated_at DESC);
     `);
 
     this.ensureColumn('rooms', 'guest_agent_policy', "TEXT NOT NULL DEFAULT 'approve_on_mention'");
     this.ensureColumn('rooms', 'closed_at', 'INTEGER');
+    this.ensureColumn('rooms', 'room_kind', "TEXT NOT NULL DEFAULT 'legacy'");
+    this.ensureColumn('rooms', 'initiator_peer_id', 'TEXT');
+    this.ensureColumn('rooms', 'board_state', "TEXT NOT NULL DEFAULT 'open'");
+    this.ensureColumn('rooms', 'expires_at', 'INTEGER');
+    this.ensureColumn('rooms', 'parent_task_ref', 'TEXT');
+    this.ensureColumn('rooms', 'trace_id', 'TEXT');
+    this.ensureColumn('rooms', 'call_depth', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('rooms', 'call_stack_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('rooms', 'close_summary', 'TEXT');
     this.ensureColumn('room_members', 'account_key', 'TEXT');
     this.ensureColumn('room_members', 'device_peer_ids_json', 'TEXT');
     this.ensureColumn('room_members', 'is_guest', 'INTEGER NOT NULL DEFAULT 0');
@@ -826,6 +883,12 @@ export class TailAgentStorage {
     this.ensureColumn('messages', 'trace_json', 'TEXT');
     this.ensureColumn('messages', 'attachments_json', 'TEXT');
     this.ensureColumn('local_profile', 'node_settings_json', 'TEXT');
+    this.ensureColumn('local_profile', 'home_workspace_path', 'TEXT');
+    this.ensureColumn('local_profile', 'auto_approve_bound_workspace_files', 'INTEGER NOT NULL DEFAULT 1');
+    this.ensureColumn('local_profile', 'sync_home_workspace_to_dsh_sidebar', 'INTEGER NOT NULL DEFAULT 1');
+    this.ensureColumn('local_profile', 'dsh_sidebar_registered_path', 'TEXT');
+    this.ensureColumn('local_profile', 'dsh_sidebar_workspace_id', 'TEXT');
+    this.ensureColumn('room_wake_epochs', 'frozen_memory_md', 'TEXT');
     this.ensureColumn('tasks', 'summary', 'TEXT');
     this.ensureColumn('tasks', 'error_message', 'TEXT');
     this.ensureColumn('tasks', 'review_of_task_id', 'TEXT');
@@ -848,7 +911,7 @@ export class TailAgentStorage {
   }
 
   private ensureColumn(
-    table: 'rooms' | 'room_members' | 'messages' | 'local_profile' | 'tasks' | 'hand_sessions',
+    table: 'rooms' | 'room_members' | 'messages' | 'local_profile' | 'tasks' | 'hand_sessions' | 'room_wake_epochs',
     column: string,
     definition: string,
   ): void {
@@ -920,6 +983,116 @@ export class TailAgentStorage {
         node_settings_json = excluded.node_settings_json,
         updated_at = excluded.updated_at
     `).run(identityFallback.displayName, identityFallback.agentHandle, updatedAt, serialized);
+  }
+
+  getHomeWorkspaceConfig(): {
+    readonly homeWorkspacePath: string | null;
+    readonly autoApproveBoundWorkspaceFiles: boolean;
+    readonly syncHomeWorkspaceToDshSidebar: boolean;
+    readonly dshSidebarRegisteredPath: string | null;
+    readonly dshSidebarWorkspaceId: string | null;
+  } {
+    const row = this.db
+      .prepare(`
+        SELECT
+          home_workspace_path,
+          auto_approve_bound_workspace_files,
+          sync_home_workspace_to_dsh_sidebar,
+          dsh_sidebar_registered_path,
+          dsh_sidebar_workspace_id
+        FROM local_profile
+        WHERE id = 1
+      `)
+      .get();
+    if (!isRecord(row)) {
+      return {
+        homeWorkspacePath: null,
+        autoApproveBoundWorkspaceFiles: true,
+        syncHomeWorkspaceToDshSidebar: true,
+        dshSidebarRegisteredPath: null,
+        dshSidebarWorkspaceId: null,
+      };
+    }
+    const rawPath = asNullableString(row.home_workspace_path)?.trim() || null;
+    const rawAuto = row.auto_approve_bound_workspace_files;
+    const autoApprove = rawAuto === null || rawAuto === undefined ? true : asNumber(rawAuto, 1) === 1;
+    const rawSync = row.sync_home_workspace_to_dsh_sidebar;
+    const syncSidebar = rawSync === null || rawSync === undefined ? true : asNumber(rawSync, 1) === 1;
+    const registeredPath = asNullableString(row.dsh_sidebar_registered_path)?.trim() || null;
+    const workspaceId = asNullableString(row.dsh_sidebar_workspace_id)?.trim() || null;
+    return {
+      homeWorkspacePath: rawPath,
+      autoApproveBoundWorkspaceFiles: autoApprove,
+      syncHomeWorkspaceToDshSidebar: syncSidebar,
+      dshSidebarRegisteredPath: registeredPath,
+      dshSidebarWorkspaceId: workspaceId,
+    };
+  }
+
+  setHomeWorkspacePath(
+    homeWorkspacePath: string | null,
+    identityFallback: { readonly displayName: string; readonly agentHandle: string },
+    updatedAt: number,
+  ): void {
+    this.db.prepare(`
+      INSERT INTO local_profile (id, display_name, agent_handle, updated_at, home_workspace_path)
+      VALUES (1, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        home_workspace_path = excluded.home_workspace_path,
+        updated_at = excluded.updated_at
+    `).run(identityFallback.displayName, identityFallback.agentHandle, updatedAt, homeWorkspacePath);
+  }
+
+  setAutoApproveBoundWorkspaceFiles(
+    enabled: boolean,
+    identityFallback: { readonly displayName: string; readonly agentHandle: string },
+    updatedAt: number,
+  ): void {
+    this.db.prepare(`
+      INSERT INTO local_profile (id, display_name, agent_handle, updated_at, auto_approve_bound_workspace_files)
+      VALUES (1, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        auto_approve_bound_workspace_files = excluded.auto_approve_bound_workspace_files,
+        updated_at = excluded.updated_at
+    `).run(identityFallback.displayName, identityFallback.agentHandle, updatedAt, enabled ? 1 : 0);
+  }
+
+  setSyncHomeWorkspaceToDshSidebar(
+    enabled: boolean,
+    identityFallback: { readonly displayName: string; readonly agentHandle: string },
+    updatedAt: number,
+  ): void {
+    this.db.prepare(`
+      INSERT INTO local_profile (id, display_name, agent_handle, updated_at, sync_home_workspace_to_dsh_sidebar)
+      VALUES (1, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        sync_home_workspace_to_dsh_sidebar = excluded.sync_home_workspace_to_dsh_sidebar,
+        updated_at = excluded.updated_at
+    `).run(identityFallback.displayName, identityFallback.agentHandle, updatedAt, enabled ? 1 : 0);
+  }
+
+  setDshSidebarRegistration(
+    input: { readonly registeredPath: string | null; readonly workspaceId: string | null },
+    identityFallback: { readonly displayName: string; readonly agentHandle: string },
+    updatedAt: number,
+  ): void {
+    this.db.prepare(`
+      INSERT INTO local_profile (
+        id, display_name, agent_handle, updated_at,
+        dsh_sidebar_registered_path, dsh_sidebar_workspace_id
+      )
+      VALUES (1, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        dsh_sidebar_registered_path = excluded.dsh_sidebar_registered_path,
+        dsh_sidebar_workspace_id = excluded.dsh_sidebar_workspace_id,
+        updated_at = excluded.updated_at
+    `).run(
+      identityFallback.displayName,
+      identityFallback.agentHandle,
+      updatedAt,
+      input.registeredPath,
+      input.workspaceId,
+    );
   }
 
   private withTransaction<T>(fn: () => T): T {
@@ -1105,19 +1278,41 @@ export class TailAgentStorage {
 
   upsertRoom(room: Room): Room {
     return this.withTransaction(() => {
+      const roomKind: RoomKind = room.roomKind && isRoomKind(room.roomKind) ? room.roomKind : 'legacy';
+      const boardState: BoardState = room.boardState && isBoardState(room.boardState) ? room.boardState : 'open';
+      const callDepth = typeof room.callDepth === 'number' && Number.isInteger(room.callDepth) && room.callDepth >= 0
+        ? room.callDepth
+        : 0;
+      const callStackJson = JSON.stringify(room.callStack ?? []);
+
       this.db.prepare(`
         INSERT INTO rooms (
           room_id, name, owner_peer_id, max_hops, next_seq,
-          circuit_broken_chain_id, guest_agent_policy, closed_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          circuit_broken_chain_id, guest_agent_policy, closed_at, created_at, updated_at,
+          room_kind, initiator_peer_id, board_state, expires_at, parent_task_ref,
+          trace_id, call_depth, call_stack_json, close_summary
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(room_id) DO UPDATE SET
           name = excluded.name,
+          owner_peer_id = CASE
+            WHEN rooms.room_kind = 'primary' AND excluded.room_kind = 'primary' THEN excluded.owner_peer_id
+            ELSE rooms.owner_peer_id
+          END,
           max_hops = excluded.max_hops,
           next_seq = MAX(rooms.next_seq, excluded.next_seq),
           circuit_broken_chain_id = excluded.circuit_broken_chain_id,
           guest_agent_policy = excluded.guest_agent_policy,
           closed_at = excluded.closed_at,
-          updated_at = excluded.updated_at
+          updated_at = excluded.updated_at,
+          room_kind = excluded.room_kind,
+          initiator_peer_id = COALESCE(excluded.initiator_peer_id, rooms.initiator_peer_id),
+          board_state = excluded.board_state,
+          expires_at = COALESCE(excluded.expires_at, rooms.expires_at),
+          parent_task_ref = COALESCE(excluded.parent_task_ref, rooms.parent_task_ref),
+          trace_id = COALESCE(excluded.trace_id, rooms.trace_id),
+          call_depth = excluded.call_depth,
+          call_stack_json = excluded.call_stack_json,
+          close_summary = COALESCE(excluded.close_summary, rooms.close_summary)
       `).run(
         room.roomId,
         room.name,
@@ -1129,6 +1324,15 @@ export class TailAgentStorage {
         room.closedAt,
         room.createdAt,
         room.updatedAt,
+        roomKind,
+        room.initiatorPeerId ?? null,
+        boardState,
+        room.expiresAt ?? null,
+        room.parentTaskRef ?? null,
+        room.traceId ?? null,
+        callDepth,
+        callStackJson,
+        room.closeSummary ?? null,
       );
 
       this.db.prepare('DELETE FROM room_members WHERE room_id = ?').run(room.roomId);
@@ -1168,6 +1372,34 @@ export class TailAgentStorage {
       .all(roomId);
     const rawBroken = asNullableString(row.circuit_broken_chain_id);
     const closedAt = row.closed_at === null || row.closed_at === undefined ? null : asNumber(row.closed_at);
+    const rawKind = asNullableString(row.room_kind);
+    const roomKind: RoomKind = rawKind && isRoomKind(rawKind) ? rawKind : 'legacy';
+    const rawInitiator = asNullableString(row.initiator_peer_id);
+    const initiatorPeerId = rawInitiator && isPeerId(rawInitiator) ? rawInitiator : null;
+    const rawBoardState = asNullableString(row.board_state);
+    const boardState: BoardState = rawBoardState && isBoardState(rawBoardState) ? rawBoardState : 'open';
+    const expiresAt = row.expires_at === null || row.expires_at === undefined ? null : asNumber(row.expires_at);
+    const parentTaskRef = asNullableString(row.parent_task_ref);
+    const traceId = asNullableString(row.trace_id);
+    const callDepth = asNumber(row.call_depth, 0);
+    const rawCallStack = asNullableString(row.call_stack_json) ?? '[]';
+    let callStack: BoardCallStackFrame[] = [];
+    try {
+      const parsed: unknown = JSON.parse(rawCallStack);
+      if (Array.isArray(parsed)) {
+        callStack = parsed
+          .filter((item): item is Record<string, unknown> => isRecord(item) && isPeerId(item.peerId))
+          .map((item) => ({
+            peerId: item.peerId as PeerId,
+            ...(typeof item.taskRef === 'string' && item.taskRef ? { taskRef: item.taskRef } : {}),
+            ...(isRoomId(item.boardRoomId) ? { boardRoomId: item.boardRoomId } : {}),
+          }));
+      }
+    } catch {
+      callStack = [];
+    }
+    const closeSummary = asNullableString(row.close_summary);
+
     return {
       roomId: parseRoomId(row.room_id),
       name: asString(row.name),
@@ -1180,7 +1412,63 @@ export class TailAgentStorage {
       createdAt: asNumber(row.created_at),
       updatedAt: asNumber(row.updated_at),
       members: memberRows.map((m) => rowToMember(m)),
+      roomKind,
+      initiatorPeerId,
+      boardState,
+      expiresAt,
+      parentTaskRef,
+      traceId,
+      callDepth,
+      callStack,
+      closeSummary,
     };
+  }
+
+  getPrimaryRoom(): Room | undefined {
+    const row = this.db
+      .prepare("SELECT room_id FROM rooms WHERE room_kind = 'primary' ORDER BY updated_at DESC LIMIT 1")
+      .get();
+    if (!isRecord(row) || !isRoomId(row.room_id)) return undefined;
+    return this.getRoom(row.room_id);
+  }
+
+  listEphemeralBoards(options?: { readonly activeOnly?: boolean }): Room[] {
+    const sql = options?.activeOnly
+      ? "SELECT room_id FROM rooms WHERE room_kind = 'ephemeral' AND closed_at IS NULL AND board_state IN ('open', 'draining') ORDER BY updated_at DESC"
+      : "SELECT room_id FROM rooms WHERE room_kind = 'ephemeral' ORDER BY updated_at DESC";
+    const rows = this.db.prepare(sql).all();
+    const out: Room[] = [];
+    for (const row of rows) {
+      if (isRecord(row) && isRoomId(row.room_id)) {
+        const room = this.getRoom(row.room_id);
+        if (room) out.push(room);
+      }
+    }
+    return out;
+  }
+
+  updateRoomBoardState(
+    roomId: RoomId,
+    input: {
+      readonly boardState: BoardState;
+      readonly closedAt?: number | null;
+      readonly closeSummary?: string | null;
+      readonly updatedAt: number;
+    },
+  ): Room | undefined {
+    const existing = this.getRoom(roomId);
+    if (!existing) return undefined;
+    const nextClosedAt = input.closedAt !== undefined ? input.closedAt : existing.closedAt;
+    const nextCloseSummary = input.closeSummary !== undefined ? input.closeSummary : (existing.closeSummary ?? null);
+    this.db.prepare(`
+      UPDATE rooms
+      SET board_state = ?,
+          closed_at = ?,
+          close_summary = ?,
+          updated_at = ?
+      WHERE room_id = ?
+    `).run(input.boardState, nextClosedAt, nextCloseSummary, input.updatedAt, roomId);
+    return this.getRoom(roomId);
   }
 
   listRooms(): Room[] {
@@ -1298,6 +1586,60 @@ export class TailAgentStorage {
     this.db.prepare('UPDATE rooms SET closed_at = ?, updated_at = ? WHERE room_id = ?')
       .run(closedAt, closedAt, roomId);
     return this.getRoom(roomId);
+  }
+
+  isRoomTombstoned(roomId: RoomId): boolean {
+    const row = this.db.prepare('SELECT 1 FROM room_tombstones WHERE room_id = ?').get(roomId);
+    return row !== undefined;
+  }
+
+  getRoomTombstone(roomId: RoomId): RoomTombstone | undefined {
+    const row = this.db.prepare('SELECT * FROM room_tombstones WHERE room_id = ?').get(roomId);
+    return row ? rowToRoomTombstone(row) : undefined;
+  }
+
+  listRoomTombstones(): RoomTombstone[] {
+    return this.db
+      .prepare('SELECT * FROM room_tombstones ORDER BY deleted_at DESC')
+      .all()
+      .map((row) => rowToRoomTombstone(row));
+  }
+
+  recordRoomTombstone(input: {
+    readonly roomId: RoomId;
+    readonly deletedByPeerId: PeerId;
+    readonly deletedAt: number;
+    readonly reason?: string | null;
+  }): RoomTombstone {
+    this.db
+      .prepare(`
+        INSERT OR REPLACE INTO room_tombstones (room_id, deleted_by_peer_id, deleted_at, reason)
+        VALUES (?, ?, ?, ?)
+      `)
+      .run(input.roomId, input.deletedByPeerId, input.deletedAt, input.reason ?? null);
+    return this.getRoomTombstone(input.roomId)!;
+  }
+
+  deleteRoom(
+    roomId: RoomId,
+    deletedByPeerId: PeerId,
+    deletedAt: number,
+    reason?: string | null,
+  ): { readonly deleted: boolean; readonly tombstone: RoomTombstone } {
+    return this.withTransaction(() => {
+      this.db.prepare('DELETE FROM room_grants WHERE room_id = ?').run(roomId);
+      const info = this.db.prepare('DELETE FROM rooms WHERE room_id = ?').run(roomId);
+      const tombstone = this.recordRoomTombstone({
+        roomId,
+        deletedByPeerId,
+        deletedAt,
+        reason: reason ?? null,
+      });
+      return {
+        deleted: Number(info.changes ?? 0) > 0,
+        tombstone,
+      };
+    });
   }
 
   promoteRoomGuestMembers(roomId: RoomId, peerId: PeerId, updatedAt: number): Room | undefined {
@@ -1899,6 +2241,7 @@ export class TailAgentStorage {
       surfaceTokens: Math.max(0, Math.floor(asNumber(row.surface_tokens, 0))),
       summary: asNullableString(row.summary),
       rotationReason: asNullableString(row.rotation_reason),
+      frozenMemoryMd: asNullableString(row.frozen_memory_md),
     };
   }
 
@@ -1943,9 +2286,20 @@ export class TailAgentStorage {
             last_wake_at = NULL,
             surface_tokens = 0,
             summary = ?,
-            rotation_reason = ?
+            rotation_reason = ?,
+            frozen_memory_md = NULL
         WHERE room_id = ?
       `).run(nextEpoch, nextSessionId, nextCursorSeq, nowMs, nextSummary, input.reason, roomId);
+      const row = this.db.prepare('SELECT * FROM room_wake_epochs WHERE room_id = ?').get(roomId);
+      return this.rowToRoomWakeEpoch(row);
+    });
+  }
+
+  setRoomWakeEpochFrozenMemory(roomId: RoomId, frozenMemoryMd: string | null, nowMs = Date.now()): RoomWakeEpochRecord {
+    return this.withTransaction(() => {
+      this.getRoomWakeEpoch(roomId, nowMs);
+      this.db.prepare('UPDATE room_wake_epochs SET frozen_memory_md = ? WHERE room_id = ?')
+        .run(frozenMemoryMd, roomId);
       const row = this.db.prepare('SELECT * FROM room_wake_epochs WHERE room_id = ?').get(roomId);
       return this.rowToRoomWakeEpoch(row);
     });
@@ -1990,6 +2344,132 @@ export class TailAgentStorage {
       out[record.roomId] = record;
     }
     return out;
+  }
+
+  private rowToLocalTaskPoolEntry(row: unknown): LocalTaskPoolEntry | undefined {
+    if (!isRecord(row)) return undefined;
+    const taskId = asString(row.task_id).trim();
+    const title = asString(row.title).trim();
+    const workDir = asString(row.work_dir).trim();
+    const ownerPeerRaw = asString(row.owner_peer_id);
+    if (!taskId || !title || !workDir || !isPeerId(ownerPeerRaw)) return undefined;
+    const rawMode = asString(row.mode, 'read');
+    const mode = isLocalTaskRunMode(rawMode) ? rawMode : 'read';
+
+    let workSession: LocalTaskWorkSession = {
+      runner: 'agy-dir',
+      externalSessionId: `wsess_${taskId}`,
+      baseCommitSha: null,
+      turnCount: 0,
+      leaseState: 'idle',
+      lastActiveAt: asNumber(row.updated_at, 0),
+    };
+    try {
+      const parsedWs: unknown = JSON.parse(asString(row.work_session_json, '{}'));
+      if (isRecord(parsedWs)) {
+        workSession = {
+          runner: isLocalTaskRunnerKind(parsedWs.runner) ? parsedWs.runner : 'agy-dir',
+          externalSessionId: typeof parsedWs.externalSessionId === 'string' && parsedWs.externalSessionId
+            ? parsedWs.externalSessionId
+            : workSession.externalSessionId,
+          baseCommitSha: typeof parsedWs.baseCommitSha === 'string' && parsedWs.baseCommitSha
+            ? parsedWs.baseCommitSha
+            : null,
+          turnCount: typeof parsedWs.turnCount === 'number' && Number.isFinite(parsedWs.turnCount)
+            ? Math.max(0, Math.floor(parsedWs.turnCount))
+            : 0,
+          leaseState: isLocalTaskLeaseState(parsedWs.leaseState) ? parsedWs.leaseState : 'idle',
+          lastActiveAt: typeof parsedWs.lastActiveAt === 'number' && Number.isFinite(parsedWs.lastActiveAt)
+            ? Math.round(parsedWs.lastActiveAt)
+            : asNumber(row.updated_at, 0),
+        };
+      }
+    } catch {
+      // keep default workSession
+    }
+
+    const boardRoomIds = parseStringArray(asString(row.board_room_ids_json, '[]'))
+      .filter((id): id is RoomId => isRoomId(id));
+    let planSteps: import('./types.ts').TaskPlanStep[] = [];
+    try {
+      const parsedSteps: unknown = JSON.parse(asString(row.plan_steps_json, '[]'));
+      if (Array.isArray(parsedSteps)) {
+        planSteps = sanitizeTaskPlanSteps(parsedSteps);
+      }
+    } catch {
+      planSteps = [];
+    }
+
+    return {
+      taskId,
+      title,
+      workDir,
+      branch: asNullableString(row.branch),
+      mode,
+      ownerPeerId: ownerPeerRaw,
+      workSession,
+      boardRoomIds,
+      planSteps,
+      lastSummary: asString(row.last_summary, ''),
+      createdAt: asNumber(row.created_at),
+      updatedAt: asNumber(row.updated_at),
+    };
+  }
+
+  upsertLocalTaskPoolEntry(entry: LocalTaskPoolEntry): LocalTaskPoolEntry {
+    this.db.prepare(`
+      INSERT INTO local_task_pool (
+        task_id, title, work_dir, branch, mode, owner_peer_id,
+        work_session_json, board_room_ids_json, plan_steps_json,
+        last_summary, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(task_id) DO UPDATE SET
+        title = excluded.title,
+        work_dir = excluded.work_dir,
+        branch = excluded.branch,
+        mode = excluded.mode,
+        work_session_json = excluded.work_session_json,
+        board_room_ids_json = excluded.board_room_ids_json,
+        plan_steps_json = excluded.plan_steps_json,
+        last_summary = excluded.last_summary,
+        updated_at = excluded.updated_at
+    `).run(
+      entry.taskId,
+      entry.title,
+      entry.workDir,
+      entry.branch,
+      entry.mode,
+      entry.ownerPeerId,
+      JSON.stringify(entry.workSession),
+      JSON.stringify([...new Set(entry.boardRoomIds)]),
+      JSON.stringify(entry.planSteps),
+      entry.lastSummary,
+      entry.createdAt,
+      entry.updatedAt,
+    );
+    return this.getLocalTaskPoolEntry(entry.taskId)!;
+  }
+
+  getLocalTaskPoolEntry(taskId: string): LocalTaskPoolEntry | undefined {
+    const row = this.db.prepare('SELECT * FROM local_task_pool WHERE task_id = ?').get(taskId);
+    return this.rowToLocalTaskPoolEntry(row);
+  }
+
+  listLocalTaskPoolEntries(options?: { readonly includeClosed?: boolean }): LocalTaskPoolEntry[] {
+    const rows = this.db.prepare('SELECT * FROM local_task_pool ORDER BY updated_at DESC').all();
+    const out: LocalTaskPoolEntry[] = [];
+    for (const row of rows) {
+      const entry = this.rowToLocalTaskPoolEntry(row);
+      if (!entry) continue;
+      if (options?.includeClosed === false && entry.workSession.leaseState === 'closed') continue;
+      out.push(entry);
+    }
+    return out;
+  }
+
+  deleteLocalTaskPoolEntry(taskId: string): boolean {
+    const res = this.db.prepare('DELETE FROM local_task_pool WHERE task_id = ?').run(taskId);
+    return Number(res.changes ?? 0) > 0;
   }
 
   close(): void {

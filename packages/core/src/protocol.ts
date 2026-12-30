@@ -7,18 +7,23 @@ import {
   isAgentTraceStepStatus,
   isApprovalId,
   isAttachmentId,
+  isBoardState,
   isChainId,
   isChallengeId,
   isGuestAgentPolicy,
   isHandSessionId,
   isInviteId,
   isKnockId,
+  isLocalTaskLeaseState,
+  isLocalTaskRunMode,
   isMemberId,
   isMessageId,
   isNodePermissionPreset,
   isPeerId,
   isRecord,
+  isRoomAttachmentKind,
   isRoomId,
+  isRoomKind,
   isSha256Hex,
   isTaskId,
   isTaskMode,
@@ -31,6 +36,8 @@ import {
   type AgentToolApprovalPayload,
   type AgentTraceStep,
   type ApprovalId,
+  type BoardCallStackFrame,
+  type BoardState,
   type ChainId,
   type ChallengeId,
   type FleetTelemetryHandSessionSummary,
@@ -51,6 +58,7 @@ import {
   type Room,
   type RoomAttachment,
   type RoomId,
+  type RoomKind,
   type RoomMember,
   type RoomMessage,
   type StealthHelloInfo,
@@ -58,6 +66,7 @@ import {
   type TaskId,
   type TaskMode,
   type TaskPlanStep,
+  type TaskPoolProjection,
   type TaskReviewVerdict,
   type TaskStatus,
   type WorkspaceKind,
@@ -279,6 +288,78 @@ export function parseRoom(raw: unknown): Room | undefined {
     if (!parsed) return undefined;
     members.push(parsed);
   }
+  let roomKind: RoomKind | undefined;
+  if (raw.roomKind !== undefined) {
+    if (!isRoomKind(raw.roomKind)) return undefined;
+    roomKind = raw.roomKind;
+  }
+  let initiatorPeerId: PeerId | null | undefined;
+  if (raw.initiatorPeerId !== undefined) {
+    if (raw.initiatorPeerId === null) {
+      initiatorPeerId = null;
+    } else if (isPeerId(raw.initiatorPeerId)) {
+      initiatorPeerId = raw.initiatorPeerId;
+    } else {
+      return undefined;
+    }
+  }
+  let boardState: BoardState | undefined;
+  if (raw.boardState !== undefined) {
+    if (!isBoardState(raw.boardState)) return undefined;
+    boardState = raw.boardState;
+  }
+  let expiresAt: number | null | undefined;
+  if (raw.expiresAt !== undefined) {
+    if (raw.expiresAt === null) {
+      expiresAt = null;
+    } else {
+      const n = readNumber(raw, 'expiresAt');
+      if (n === undefined) return undefined;
+      expiresAt = n;
+    }
+  }
+  const parentTaskRef = raw.parentTaskRef === null
+    ? null
+    : raw.parentTaskRef !== undefined
+      ? readString(raw, 'parentTaskRef')
+      : undefined;
+  if (raw.parentTaskRef !== undefined && parentTaskRef === undefined) return undefined;
+  const traceId = raw.traceId === null
+    ? null
+    : raw.traceId !== undefined
+      ? readString(raw, 'traceId')
+      : undefined;
+  if (raw.traceId !== undefined && traceId === undefined) return undefined;
+  let callDepth: number | undefined;
+  if (raw.callDepth !== undefined) {
+    const d = readNumber(raw, 'callDepth');
+    if (d === undefined || !Number.isInteger(d) || d < 0) return undefined;
+    callDepth = d;
+  }
+  let callStack: BoardCallStackFrame[] | undefined;
+  if (raw.callStack !== undefined) {
+    if (!Array.isArray(raw.callStack)) return undefined;
+    callStack = [];
+    for (const item of raw.callStack) {
+      if (!isRecord(item) || !isPeerId(item.peerId)) return undefined;
+      const tr = item.taskRef !== undefined ? readString(item, 'taskRef') : undefined;
+      if (item.taskRef !== undefined && tr === undefined) return undefined;
+      const br = item.boardRoomId !== undefined ? (isRoomId(item.boardRoomId) ? item.boardRoomId : undefined) : undefined;
+      if (item.boardRoomId !== undefined && br === undefined) return undefined;
+      callStack.push({
+        peerId: item.peerId,
+        ...(tr !== undefined ? { taskRef: tr } : {}),
+        ...(br !== undefined ? { boardRoomId: br } : {}),
+      });
+    }
+  }
+  const closeSummary = raw.closeSummary === null
+    ? null
+    : raw.closeSummary !== undefined
+      ? readString(raw, 'closeSummary')
+      : undefined;
+  if (raw.closeSummary !== undefined && closeSummary === undefined) return undefined;
+
   return {
     roomId,
     name,
@@ -291,6 +372,15 @@ export function parseRoom(raw: unknown): Room | undefined {
     createdAt,
     updatedAt,
     members,
+    ...(roomKind !== undefined ? { roomKind } : {}),
+    ...(initiatorPeerId !== undefined ? { initiatorPeerId } : {}),
+    ...(boardState !== undefined ? { boardState } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    ...(parentTaskRef !== undefined ? { parentTaskRef } : {}),
+    ...(traceId !== undefined ? { traceId } : {}),
+    ...(callDepth !== undefined ? { callDepth } : {}),
+    ...(callStack !== undefined ? { callStack } : {}),
+    ...(closeSummary !== undefined ? { closeSummary } : {}),
   };
 }
 
@@ -413,10 +503,21 @@ export function parseRoomAttachment(raw: unknown): RoomAttachment | undefined {
   }
   const width = raw.width;
   const height = raw.height;
+  const kind = raw.kind;
+  const durationSec = raw.durationSec;
   if (width !== undefined && (typeof width !== 'number' || !Number.isInteger(width) || width <= 0)) {
     return undefined;
   }
   if (height !== undefined && (typeof height !== 'number' || !Number.isInteger(height) || height <= 0)) {
+    return undefined;
+  }
+  if (kind !== undefined && !isRoomAttachmentKind(kind)) {
+    return undefined;
+  }
+  if (
+    durationSec !== undefined &&
+    (typeof durationSec !== 'number' || !Number.isFinite(durationSec) || durationSec < 0 || durationSec > 604_800)
+  ) {
     return undefined;
   }
   return {
@@ -424,10 +525,12 @@ export function parseRoomAttachment(raw: unknown): RoomAttachment | undefined {
     sha256,
     name,
     mimeType,
+    ...(kind !== undefined ? { kind } : {}),
     sizeBytes,
     originPeerId,
     ...(width !== undefined ? { width } : {}),
     ...(height !== undefined ? { height } : {}),
+    ...(durationSec !== undefined ? { durationSec } : {}),
   };
 }
 
@@ -769,6 +872,7 @@ export const KNOWN_WS_FRAME_TYPES = new Set<string>([
   'room.ack',
   'room.member_removed',
   'room.closed',
+  'room.deleted',
   'room.guest_promoted',
   'room.agent_status',
   'room.agent_stop',
@@ -828,6 +932,13 @@ export type WsFrame =
   | { readonly type: 'room.ack'; readonly requestId: string; readonly ok: false; readonly error: string }
   | { readonly type: 'room.member_removed'; readonly roomId: RoomId; readonly peerId: PeerId; readonly notice?: RoomMessage }
   | { readonly type: 'room.closed'; readonly roomId: RoomId; readonly reason: string }
+  | {
+      readonly type: 'room.deleted';
+      readonly roomId: RoomId;
+      readonly deletedByPeerId: PeerId;
+      readonly deletedAt: number;
+      readonly reason?: string;
+    }
   | { readonly type: 'room.guest_promoted'; readonly roomId: RoomId; readonly hostPeer: WsPromotedHostPeer }
   | {
       readonly type: 'room.agent_status';
@@ -935,6 +1046,17 @@ export type WsFrame =
       readonly originTaskId: TaskId;
       readonly remoteTaskId?: TaskId;
       readonly roomId: RoomId;
+    }
+  | {
+      readonly type: 'board.closed';
+      readonly roomId: RoomId;
+      readonly closedByPeerId: PeerId;
+      readonly closedAt: number;
+      readonly summary: string;
+    }
+  | {
+      readonly type: 'task.projection';
+      readonly projection: TaskPoolProjection;
     }
   | {
       readonly type: 'fleet.telemetry';
@@ -1366,6 +1488,21 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
       if (!isRoomId(roomId)) return undefined;
       return { type: 'room.closed', roomId, reason };
     }
+    case 'room.deleted': {
+      const roomId = raw.roomId;
+      const deletedByPeerId = raw.deletedByPeerId;
+      const deletedAt = readNumber(raw, 'deletedAt');
+      if (!isRoomId(roomId) || !isPeerId(deletedByPeerId) || deletedAt === undefined) return undefined;
+      const reason = raw.reason !== undefined ? readString(raw, 'reason') : undefined;
+      if (raw.reason !== undefined && reason === undefined) return undefined;
+      return {
+        type: 'room.deleted',
+        roomId,
+        deletedByPeerId,
+        deletedAt,
+        ...(reason !== undefined ? { reason } : {}),
+      };
+    }
     case 'room.guest_promoted': {
       const roomId = raw.roomId;
       const hostPeer = raw.hostPeer;
@@ -1664,6 +1801,80 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
         originTaskId,
         roomId,
         ...(remoteTaskId !== undefined ? { remoteTaskId } : {}),
+      };
+    }
+    case 'board.closed': {
+      const roomId = raw.roomId;
+      const closedByPeerId = raw.closedByPeerId;
+      const closedAt = readNumber(raw, 'closedAt');
+      const summary = readString(raw, 'summary');
+      if (!isRoomId(roomId) || !isPeerId(closedByPeerId) || closedAt === undefined || summary === undefined) {
+        return undefined;
+      }
+      return {
+        type: 'board.closed',
+        roomId,
+        closedByPeerId,
+        closedAt,
+        summary,
+      };
+    }
+    case 'task.projection': {
+      if (!isRecord(raw.projection)) return undefined;
+      const p = raw.projection;
+      const taskId = readString(p, 'taskId');
+      const ownerPeerId = p.ownerPeerId;
+      const ownerHandle = readString(p, 'ownerHandle');
+      const ownerDisplayName = readString(p, 'ownerDisplayName');
+      const title = readString(p, 'title');
+      const projectLabel = readString(p, 'projectLabel');
+      const branch = p.branch === null ? null : typeof p.branch === 'string' ? p.branch : undefined;
+      const turnCount = readNumber(p, 'turnCount');
+      const lastSummary = readString(p, 'lastSummary');
+      const updatedAt = readNumber(p, 'updatedAt');
+      if (
+        !taskId ||
+        !isPeerId(ownerPeerId) ||
+        !ownerHandle ||
+        !ownerDisplayName ||
+        !title ||
+        !projectLabel ||
+        containsAbsoluteFsPath(projectLabel) ||
+        branch === undefined ||
+        (branch !== null && containsAbsoluteFsPath(branch)) ||
+        !isLocalTaskRunMode(p.mode) ||
+        !isLocalTaskLeaseState(p.leaseState) ||
+        turnCount === undefined ||
+        lastSummary === undefined ||
+        updatedAt === undefined ||
+        !Array.isArray(p.boardRoomIds)
+      ) {
+        return undefined;
+      }
+      const boardRoomIds: RoomId[] = [];
+      for (const bid of p.boardRoomIds) {
+        if (!isRoomId(bid)) return undefined;
+        boardRoomIds.push(bid);
+      }
+      const planSteps = Array.isArray(p.planSteps) ? sanitizeTaskPlanSteps(p.planSteps) : [];
+      return {
+        type: 'task.projection',
+        projection: {
+          taskId,
+          ownerPeerId,
+          ownerHandle,
+          ownerDisplayName,
+          title,
+          projectLabel,
+          branch,
+          mode: p.mode,
+          leaseState: p.leaseState,
+          turnCount: Math.max(0, Math.floor(turnCount)),
+          boardRoomIds,
+          planSteps,
+          lastSummary,
+          updatedAt,
+        },
       };
     }
     case 'fleet.telemetry': {

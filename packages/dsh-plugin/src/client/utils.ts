@@ -1,4 +1,12 @@
-import type { DiscoveredPeer, MatchedPeer, Room, RoomMember, RoomMessage, TailAgentStateSnapshot } from '../shared/api.ts';
+import type {
+  DiscoveredPeer,
+  MatchedPeer,
+  Room,
+  RoomAttachmentKind,
+  RoomMember,
+  RoomMessage,
+  TailAgentStateSnapshot,
+} from '../shared/api.ts';
 
 const AVATAR_TONES = [
   'linear-gradient(135deg, #4f86f7, #345ec9)',
@@ -201,8 +209,19 @@ export function peerBadgeInfo(
 }
 
 export function resolveActiveRoom(snapshot: TailAgentStateSnapshot | null, roomId: string | null): Room | null {
-  if (!snapshot || !roomId) return null;
-  return snapshot.rooms.find((r) => r.roomId === roomId) ?? null;
+  if (!snapshot) return null;
+  if (roomId) {
+    const exact = snapshot.rooms.find((r) => r.roomId === roomId && r.roomKind !== 'ephemeral');
+    if (exact) return exact;
+  }
+  if (snapshot.primaryRoomId) {
+    const primary = snapshot.rooms.find((r) => r.roomId === snapshot.primaryRoomId);
+    if (primary) return primary;
+  }
+  return snapshot.rooms.find((r) => r.roomKind === 'primary')
+    ?? snapshot.rooms.find((r) => r.roomKind !== 'ephemeral')
+    ?? snapshot.rooms[0]
+    ?? null;
 }
 
 export function memberDisplayName(member: RoomMember | undefined, fallbackHandle: string): string {
@@ -332,11 +351,80 @@ export function isRoomGuestOnSelf(room: Room | null, snapshot: TailAgentStateSna
   return Boolean(snapshot.roomGuests?.some((g) => g.roomId === room.roomId && g.role === 'host'));
 }
 
+export function canManageRoomInClient(room: Room | null, snapshot: TailAgentStateSnapshot | null): boolean {
+  if (!room) return false;
+  if (typeof room.canManage === 'boolean') return room.canManage;
+  if (!snapshot) return false;
+  if (room.ownerPeerId === snapshot.self.peerId) return true;
+  if (isRoomGuestOnSelf(room, snapshot)) return false;
+  return snapshot.peers.some((p) => p.peerId === room.ownerPeerId && p.sameAccount);
+}
+
 const PREVIEWABLE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const PREVIEWABLE_VIDEO_MIMES = new Set(['video/mp4', 'video/webm', 'video/quicktime']);
+const PREVIEWABLE_AUDIO_MIMES = new Set([
+  'audio/mpeg',
+  'audio/wav',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/webm',
+  'audio/flac',
+  'audio/aac',
+]);
+const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+const VIDEO_EXTENSIONS = new Set(['.mp4', '.m4v', '.mov', '.webm']);
+const AUDIO_EXTENSIONS = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.oga', '.weba', '.flac', '.aac']);
+
+function fileExtLower(name: string | undefined): string {
+  if (!name) return '';
+  const dot = name.lastIndexOf('.');
+  return dot === -1 ? '' : name.slice(dot).toLowerCase();
+}
 
 export function isPreviewableImageMime(mimeType: string): boolean {
   const base = mimeType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
   return PREVIEWABLE_IMAGE_MIMES.has(base);
+}
+
+export function isPreviewableVideoMime(mimeType: string): boolean {
+  const base = mimeType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  return PREVIEWABLE_VIDEO_MIMES.has(base);
+}
+
+export function isPreviewableAudioMime(mimeType: string): boolean {
+  const base = mimeType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  return PREVIEWABLE_AUDIO_MIMES.has(base);
+}
+
+export function classifyClientAttachmentKind(
+  mimeType: string | undefined,
+  fileName?: string,
+  explicitKind?: RoomAttachmentKind,
+): RoomAttachmentKind {
+  if (explicitKind) return explicitKind;
+  const base = (mimeType ?? '').split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  if (PREVIEWABLE_IMAGE_MIMES.has(base) || base === 'image/heic' || base === 'image/heif' || base === 'image/avif') {
+    return 'image';
+  }
+  if (base.startsWith('video/')) return 'video';
+  if (base.startsWith('audio/')) return 'audio';
+  const ext = fileExtLower(fileName);
+  if (IMAGE_EXTENSIONS.has(ext)) return 'image';
+  if (VIDEO_EXTENSIONS.has(ext)) return 'video';
+  if (AUDIO_EXTENSIONS.has(ext)) return 'audio';
+  return 'file';
+}
+
+export function formatMediaDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0:00';
+  const total = Math.max(0, Math.round(seconds));
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
 export function formatBytes(bytes: number): string {
@@ -346,10 +434,18 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`;
 }
 
+export interface ProbedMediaMeta {
+  readonly width?: number;
+  readonly height?: number;
+  readonly durationSec?: number;
+  readonly posterDataUrl?: string;
+}
+
 export async function readImageFileDimensions(
   file: File,
 ): Promise<{ readonly width: number; readonly height: number } | undefined> {
-  if (!isPreviewableImageMime(file.type)) return undefined;
+  const isImage = isPreviewableImageMime(file.type) || IMAGE_EXTENSIONS.has(fileExtLower(file.name));
+  if (!isImage) return undefined;
   let objectUrl = '';
   try {
     objectUrl = URL.createObjectURL(file);
@@ -376,4 +472,132 @@ export async function readImageFileDimensions(
   } finally {
     if (objectUrl) URL.revokeObjectURL(objectUrl);
   }
+}
+
+export async function probeMediaFile(file: File): Promise<ProbedMediaMeta | undefined> {
+  const kind = classifyClientAttachmentKind(file.type, file.name);
+  if (kind === 'image') {
+    return readImageFileDimensions(file);
+  }
+
+  if (kind === 'video') {
+    let objectUrl = '';
+    try {
+      objectUrl = URL.createObjectURL(file);
+      return await new Promise<ProbedMediaMeta | undefined>((resolve) => {
+        const video = document.createElement('video');
+        video.muted = true;
+        video.playsInline = true;
+        video.preload = 'metadata';
+        let settled = false;
+        const finish = (meta: ProbedMediaMeta | undefined) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          video.removeAttribute('src');
+          video.load();
+          resolve(meta);
+        };
+        const timer = window.setTimeout(() => finish(undefined), 2500);
+
+        const buildMeta = (posterDataUrl?: string): ProbedMediaMeta => {
+          const width = video.videoWidth > 0 ? Math.floor(video.videoWidth) : undefined;
+          const height = video.videoHeight > 0 ? Math.floor(video.videoHeight) : undefined;
+          const durationSec =
+            Number.isFinite(video.duration) && video.duration > 0
+              ? Math.round(video.duration * 100) / 100
+              : undefined;
+          return {
+            ...(width !== undefined ? { width } : {}),
+            ...(height !== undefined ? { height } : {}),
+            ...(durationSec !== undefined ? { durationSec } : {}),
+            ...(posterDataUrl ? { posterDataUrl } : {}),
+          };
+        };
+
+        const capturePoster = () => {
+          let posterDataUrl: string | undefined;
+          try {
+            if (video.videoWidth > 0 && video.videoHeight > 0) {
+              const canvas = document.createElement('canvas');
+              canvas.width = 96;
+              canvas.height = 96;
+              const ctx = canvas.getContext('2d');
+              if (ctx) {
+                const scale = Math.max(96 / video.videoWidth, 96 / video.videoHeight);
+                const sw = 96 / scale;
+                const sh = 96 / scale;
+                const sx = (video.videoWidth - sw) / 2;
+                const sy = (video.videoHeight - sh) / 2;
+                ctx.drawImage(video, sx, sy, sw, sh, 0, 0, 96, 96);
+                posterDataUrl = canvas.toDataURL('image/jpeg', 0.72);
+              }
+            }
+          } catch {
+            posterDataUrl = undefined;
+          }
+          finish(buildMeta(posterDataUrl));
+        };
+
+        video.onloadedmetadata = () => {
+          if (video.videoWidth <= 0 || video.videoHeight <= 0) {
+            finish(buildMeta());
+            return;
+          }
+          const seekTo = Number.isFinite(video.duration) && video.duration > 0.2 ? 0.1 : 0;
+          video.onseeked = capturePoster;
+          video.onloadeddata = () => {
+            if (seekTo === 0) capturePoster();
+          };
+          try {
+            video.currentTime = seekTo;
+          } catch {
+            capturePoster();
+          }
+        };
+        video.onerror = () => finish(undefined);
+        video.src = objectUrl;
+      });
+    } catch {
+      return undefined;
+    } finally {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  if (kind === 'audio') {
+    let objectUrl = '';
+    try {
+      objectUrl = URL.createObjectURL(file);
+      return await new Promise<ProbedMediaMeta | undefined>((resolve) => {
+        const audio = document.createElement('audio');
+        audio.preload = 'metadata';
+        let settled = false;
+        const finish = (meta: ProbedMediaMeta | undefined) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          audio.removeAttribute('src');
+          audio.load();
+          resolve(meta);
+        };
+        const timer = window.setTimeout(() => finish(undefined), 2000);
+        audio.onloadedmetadata = () => {
+          const durationSec =
+            Number.isFinite(audio.duration) && audio.duration > 0
+              ? Math.round(audio.duration * 100) / 100
+              : undefined;
+          finish(durationSec !== undefined ? { durationSec } : undefined);
+        };
+        audio.onerror = () => finish(undefined);
+        audio.src = objectUrl;
+      });
+    } catch {
+      return undefined;
+    } finally {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  return undefined;
 }

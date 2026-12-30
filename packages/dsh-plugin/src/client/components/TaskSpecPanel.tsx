@@ -48,6 +48,7 @@ import { computeSimpleLineDiff, formatDurationMMSS, formatTemplate } from '../ut
 
 interface TaskSpecPanelProps {
   readonly floatingMode?: boolean;
+  readonly hasPoolTasks?: boolean;
   readonly creatingExternal?: boolean;
   readonly onCreatingChange?: (creating: boolean) => void;
   readonly room: Room;
@@ -304,6 +305,7 @@ function CompletedStatusGlyph({ status }: { readonly status: TaskStatus }) {
 
 export function TaskSpecPanel({
   floatingMode = false,
+  hasPoolTasks = false,
   creatingExternal,
   onCreatingChange,
   room,
@@ -944,20 +946,36 @@ export function TaskSpecPanel({
 
           {tasks.length === 0 ? (
             floatingMode ? (
-              <div className="ta-float-empty-tag" data-testid="ta-empty-tasks-tag">
-                <span>{t('room.emptyTasksTag')}</span>
-                {!isGuest && room.closedAt === null && (
-                  <button
-                    type="button"
-                    className="ta-float-empty-new-btn"
-                    data-testid="ta-new-task-btn"
-                    onClick={() => setCreating(true)}
-                  >
-                    <IconPlusOutlineRegular size={11} />
-                    <span>{t('room.newTaskShort')}</span>
-                  </button>
-                )}
-              </div>
+              hasPoolTasks ? (
+                !isGuest && room.closedAt === null ? (
+                  <div className="ta-float-quiet-new-row">
+                    <button
+                      type="button"
+                      className="ta-float-empty-new-btn"
+                      data-testid="ta-new-task-btn"
+                      onClick={() => setCreating(true)}
+                    >
+                      <IconPlusOutlineRegular size={11} />
+                      <span>{t('task.newBtn')}</span>
+                    </button>
+                  </div>
+                ) : null
+              ) : (
+                <div className="ta-float-empty-tag" data-testid="ta-empty-tasks-tag">
+                  <span>{t('room.emptyTasksTag')}</span>
+                  {!isGuest && room.closedAt === null && (
+                    <button
+                      type="button"
+                      className="ta-float-empty-new-btn"
+                      data-testid="ta-new-task-btn"
+                      onClick={() => setCreating(true)}
+                    >
+                      <IconPlusOutlineRegular size={11} />
+                      <span>{t('room.newTaskShort')}</span>
+                    </button>
+                  )}
+                </div>
+              )
             ) : (
               <div className="ta-empty-hint">{t('room.noTasksYet')}</div>
             )

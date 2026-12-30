@@ -1,44 +1,55 @@
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
+  IconCheckCircleFillRegular,
+  IconChevronDownOutlineRegular,
+  IconChevronRightOutlineRegular,
   IconCloseOutlineRegular,
   IconFullscreenOutlineRegular,
-  IconLinkOutlineRegular,
   IconPlusOutlineRegular,
   IconSettingsOutlineRegular,
-  Tag,
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import type {
   AgentStatusEvent,
   AgentToolApprovalDecision,
   HandSessionRecord,
+  LocalTaskPoolEntry,
   PlaybookListResult,
   Room,
   RoomWorkspaceBindingView,
   TailAgentStateSnapshot,
   TaskDetail,
+  TaskPlanStep,
   TaskPlanStepStatus,
+  TaskPoolProjection,
   TaskRecord,
   TaskRevisionRecord,
 } from '../../shared/api.ts';
+import { computeTaskPlanProgress } from '../../shared/plan-progress.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
-import { avatarBackground, avatarInitials, isRoomGuestOnSelf, memberDisplayName } from '../utils.ts';
+import {
+  avatarBackground,
+  avatarInitials,
+  formatTemplate,
+  isRoomGuestOnSelf,
+  memberDisplayName,
+} from '../utils.ts';
 import { MembersPopover } from './MembersPopover.tsx';
+import type { TaskPoolInspectTarget } from './TaskPoolDetailModal.tsx';
 import { TaskSpecPanel } from './TaskSpecPanel.tsx';
 
 interface RightFloatingRailProps {
   readonly open: boolean;
   readonly expanded: boolean;
   readonly room: Room | null;
-  readonly rooms: readonly Room[];
-  readonly selectedRoomId: string | null;
-  readonly unreadByRoom: Readonly<Record<string, number>>;
   readonly settingsAlertCount: number;
   readonly snapshot: TailAgentStateSnapshot | null;
   readonly roomWorkspaces: readonly RoomWorkspaceBindingView[];
   readonly handSessions: readonly HandSessionRecord[];
   readonly workingAgents: readonly AgentStatusEvent[];
   readonly tasks: readonly TaskRecord[];
+  readonly localTaskPool: readonly LocalTaskPoolEntry[];
+  readonly remoteTaskProjections: readonly TaskPoolProjection[];
   readonly selectedTaskId: string | null;
   readonly taskDetailById: Readonly<Record<string, TaskDetail>>;
   readonly playbooks: PlaybookListResult | null;
@@ -46,15 +57,13 @@ interface RightFloatingRailProps {
   readonly onToggleExpand: () => void;
   readonly onCloseNarrow: () => void;
   readonly onOpenSettings: () => void;
-  readonly onSelectRoom: (roomId: string) => void;
-  readonly onOpenCreateRoom: () => void;
-  readonly onOpenJoinLanRoom: () => void;
   readonly onOpenInvite: (tab?: 'tailnet' | 'lan') => void;
   readonly onMention: (handle: string) => void;
   readonly onRequestDismatch: (peerId: string, name: string) => void;
   readonly onKickGuest: (roomId: string, peerId: string) => void;
   readonly onPromoteGuest: (roomId: string, peerId: string) => void;
   readonly onSelectTask: (taskId: string | null) => void;
+  readonly onInspectTaskPool: (target: TaskPoolInspectTarget) => void;
   readonly onLoadTaskDetail: (taskId: string) => Promise<TaskDetail>;
   readonly onCreateTask: (input: {
     readonly roomId: string;
@@ -104,19 +113,30 @@ interface RightFloatingRailProps {
 
 const MAX_VISIBLE_AVATARS = 5;
 
+interface AggregatedPoolCard {
+  readonly key: string;
+  readonly nodeLabel: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly leaseState: 'idle' | 'busy' | 'stale' | 'closed';
+  readonly boardRoomIds: readonly string[];
+  readonly planSteps: readonly TaskPlanStep[];
+  readonly updatedAt: number;
+  readonly target: TaskPoolInspectTarget;
+}
+
 export function RightFloatingRail({
   open,
   expanded,
   room,
-  rooms,
-  selectedRoomId,
-  unreadByRoom,
   settingsAlertCount,
   snapshot,
   roomWorkspaces,
   handSessions,
   workingAgents,
   tasks,
+  localTaskPool,
+  remoteTaskProjections,
   selectedTaskId,
   taskDetailById,
   playbooks,
@@ -124,15 +144,13 @@ export function RightFloatingRail({
   onToggleExpand,
   onCloseNarrow,
   onOpenSettings,
-  onSelectRoom,
-  onOpenCreateRoom,
-  onOpenJoinLanRoom,
   onOpenInvite,
   onMention,
   onRequestDismatch,
   onKickGuest,
   onPromoteGuest,
   onSelectTask,
+  onInspectTaskPool,
   onLoadTaskDetail,
   onCreateTask,
   onReviseTask,
@@ -148,18 +166,148 @@ export function RightFloatingRail({
 }: RightFloatingRailProps) {
   const [membersOpen, setMembersOpen] = useState(false);
   const [creatingTask, setCreatingTask] = useState(false);
+  const [completedPoolOpen, setCompletedPoolOpen] = useState(false);
   const membersAnchorRef = useRef<HTMLDivElement>(null);
 
   const isGuest = room ? isRoomGuestOnSelf(room, snapshot) : false;
-  const isOwner = Boolean(room && snapshot && room.ownerPeerId === snapshot.self.peerId);
+  const isOwner = Boolean(room && snapshot && (room.ownerPeerId === snapshot.self.peerId || room.canManage));
   const isClosed = Boolean(room && room.closedAt !== null);
   const activeInvite = room ? (snapshot?.roomInvites?.find((inv) => inv.roomId === room.roomId) ?? null) : null;
 
   const hasSelectedTask = Boolean(room && selectedTaskId && tasks.some((item) => item.taskId === selectedTaskId));
   const detailActive = Boolean(room && (hasSelectedTask || creatingTask));
 
-  const visibleMembers = room ? room.members.slice(0, MAX_VISIBLE_AVATARS) : [];
-  const overflowCount = room ? Math.max(0, room.members.length - visibleMembers.length) : 0;
+  // Online machine avatars: show device agent members (each machine has 1 agent member) so the capsule
+  // cleanly reflects all local + synced same-account machines.
+  const machineMembers = useMemo(() => {
+    if (!room) return [];
+    const agents = room.members.filter((m) => m.kind === 'agent');
+    return agents.length > 0 ? agents : room.members;
+  }, [room]);
+
+  const visibleMembers = machineMembers.slice(0, MAX_VISIBLE_AVATARS);
+  const overflowCount = Math.max(0, machineMembers.length - visibleMembers.length);
+
+  const isMachineOnline = (peerId: string): boolean => {
+    if (snapshot && peerId === snapshot.self.peerId) return true;
+    return Boolean(snapshot?.peers.find((p) => p.peerId === peerId)?.connected);
+  };
+
+  // Aggregate Local Task Pool + cross-machine Task Pool projections into quiet floating cards.
+  const aggregatedPoolCards = useMemo<readonly AggregatedPoolCard[]>(() => {
+    const localCards: AggregatedPoolCard[] = localTaskPool.map((entry) => ({
+      key: `local:${entry.taskId}`,
+      nodeLabel: entry.ownerHandle || snapshot?.self.agentHandle || 'local',
+      title: entry.title,
+      summary: entry.lastSummary,
+      leaseState: entry.workSession.leaseState,
+      boardRoomIds: entry.boardRoomIds,
+      planSteps: entry.planSteps,
+      updatedAt: entry.updatedAt,
+      target: { kind: 'local', entry },
+    }));
+    const remoteCards: AggregatedPoolCard[] = remoteTaskProjections.map((proj) => ({
+      key: `remote:${proj.ownerPeerId}:${proj.taskId}`,
+      nodeLabel: proj.ownerHandle || proj.ownerDisplayName,
+      title: proj.title,
+      summary: proj.lastSummary,
+      leaseState: proj.leaseState,
+      boardRoomIds: proj.boardRoomIds,
+      planSteps: proj.planSteps,
+      updatedAt: proj.updatedAt,
+      target: { kind: 'remote', projection: proj },
+    }));
+    return [...localCards, ...remoteCards].sort((a, b) => {
+      if (a.leaseState === 'busy' && b.leaseState !== 'busy') return -1;
+      if (b.leaseState === 'busy' && a.leaseState !== 'busy') return 1;
+      return b.updatedAt - a.updatedAt;
+    });
+  }, [localTaskPool, remoteTaskProjections, snapshot?.self.agentHandle]);
+
+  const activePoolCards = useMemo(
+    () => aggregatedPoolCards.filter((c) => c.leaseState !== 'closed'),
+    [aggregatedPoolCards],
+  );
+  const completedPoolCards = useMemo(
+    () => aggregatedPoolCards.filter((c) => c.leaseState === 'closed'),
+    [aggregatedPoolCards],
+  );
+
+  const renderPoolCard = (card: AggregatedPoolCard) => {
+    const progress = card.planSteps.length > 0 ? computeTaskPlanProgress(card.planSteps) : null;
+    const dotClass =
+      card.leaseState === 'busy'
+        ? 'ta-dot-blue'
+        : card.leaseState === 'stale'
+          ? 'ta-dot-amber'
+          : 'ta-dot-green';
+    const hasBoard = card.boardRoomIds.length > 0;
+    return (
+      <div
+        key={card.key}
+        role="button"
+        tabIndex={0}
+        className="ta-pool-task-card"
+        data-testid={`ta-pool-card-${card.key}`}
+        onClick={() => onInspectTaskPool(card.target)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onInspectTaskPool(card.target);
+          }
+        }}
+      >
+        <div className="ta-pool-card-head">
+          <span className="ta-pool-node-tag">
+            <span className={`ta-pool-state-dot ${dotClass}`} aria-hidden="true" />
+            <span>{card.nodeLabel}</span>
+          </span>
+          {hasBoard && (
+            <button
+              type="button"
+              className="ta-pool-board-badge"
+              data-testid={`ta-pool-board-btn-${card.key}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onInspectTaskPool({
+                  ...card.target,
+                  initialBoardId: card.boardRoomIds[0]!,
+                } as TaskPoolInspectTarget);
+              }}
+            >
+              {t('swarm.boardBadge')}
+            </button>
+          )}
+        </div>
+        <div className="ta-pool-card-title">{card.title}</div>
+        {card.summary && (
+          <div className="ta-pool-card-summary">{card.summary}</div>
+        )}
+        {progress && progress.total > 0 && (
+          <div className="ta-pool-card-progress">
+            <div className="ta-pool-progress-track">
+              <span
+                className="ta-pool-progress-fill"
+                style={{ width: `${progress.percent}%` }}
+              />
+            </div>
+            <div className="ta-pool-steps-compact">
+              {card.planSteps.slice(0, 3).map((step) => (
+                <div key={step.id} className={`ta-pool-step-line ta-step-${step.status}`}>
+                  <span className="ta-pool-step-glyph" aria-hidden="true">
+                    {step.status === 'done'
+                      ? <IconCheckCircleFillRegular size={11} />
+                      : <span className={`ta-pool-step-dot ta-${step.status}`} />}
+                  </span>
+                  <span className="ta-pool-step-text">{step.title}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <aside
@@ -167,7 +315,7 @@ export function RightFloatingRail({
       data-testid="ta-right-drawer"
       aria-label={t('room.floatingTagsToggle')}
     >
-      {/* Row 1: Floating + Invite & Member Avatars capsule + quiet Settings trigger */}
+      {/* Row 1: Online Machine Avatars capsule + quiet Settings trigger (NO Room Switcher!) */}
       <div className="ta-float-row1" ref={membersAnchorRef}>
         {room ? (
           <div className="ta-float-members-tag" data-testid="ta-floating-members-tag">
@@ -197,15 +345,17 @@ export function RightFloatingRail({
                 <span className="ta-float-avatar-stack">
                   {visibleMembers.map((member) => {
                     const displayName = memberDisplayName(member, member.handle);
+                    const online = isMachineOnline(member.peerId);
                     return (
                       <span
                         key={member.memberId}
-                        className={`ta-float-avatar${member.kind === 'agent' ? ' ta-agent' : ''}`}
+                        className={`ta-float-avatar${member.kind === 'agent' ? ' ta-agent' : ''}${online ? ' ta-online' : ''}`}
                         style={{ background: avatarBackground(member.memberId) }}
                         title={`${displayName} (@${member.handle})`}
                         aria-hidden="true"
                       >
                         {avatarInitials(displayName)}
+                        {online && <span className="ta-avatar-online-dot" />}
                       </span>
                     );
                   })}
@@ -259,85 +409,7 @@ export function RightFloatingRail({
         )}
       </div>
 
-      {/* Row 2: Compact Floating Rooms Card (hidden when a Task Detail / Create form is open) */}
-      {!detailActive && (
-        <section
-          className="ta-float-rooms-card"
-          data-testid="ta-floating-rooms-card"
-          aria-label={t('sidebar.rooms')}
-        >
-          <div className="ta-float-rooms-head">
-            <span>{t('sidebar.rooms')}</span>
-            <div className="ta-float-rooms-actions">
-              <Tooltip label={t('sidebar.joinLanRoom')} side="bottom">
-                <button
-                  type="button"
-                  className="ta-icon-btn"
-                  data-testid="ta-join-lan-room-btn"
-                  aria-label={t('sidebar.joinLanRoom')}
-                  onClick={onOpenJoinLanRoom}
-                >
-                  <IconLinkOutlineRegular size={12} />
-                </button>
-              </Tooltip>
-              <Tooltip label={t('sidebar.createRoom')} side="bottom">
-                <button
-                  type="button"
-                  className="ta-icon-btn"
-                  data-testid="ta-create-room-btn"
-                  aria-label={t('sidebar.createRoom')}
-                  onClick={onOpenCreateRoom}
-                >
-                  <IconPlusOutlineRegular size={13} />
-                </button>
-              </Tooltip>
-            </div>
-          </div>
-
-          <div className="ta-float-rooms-list">
-            {rooms.length === 0 ? (
-              <div className="ta-empty-hint">{t('sidebar.noRooms')}</div>
-            ) : (
-              rooms.map((item) => {
-                const unread = unreadByRoom[item.roomId] ?? 0;
-                const isRoomOwner = Boolean(snapshot && item.ownerPeerId === snapshot.self.peerId);
-                const active = item.roomId === selectedRoomId;
-                const isGuestRoom = !isRoomOwner && Boolean(
-                  snapshot?.roomGuests?.some((g) => g.roomId === item.roomId && g.role === 'host'),
-                );
-                const hasPending = Boolean(
-                  snapshot?.pendingKnocks?.some((k) => k.roomId === item.roomId) ||
-                  snapshot?.pendingAgentApprovals?.some((a) => a.roomId === item.roomId),
-                );
-                return (
-                  <button
-                    key={item.roomId}
-                    type="button"
-                    data-testid={`ta-room-${item.roomId}`}
-                    className={`ta-room-row${active ? ' ta-active' : ''}`}
-                    onClick={() => {
-                      onSelectRoom(item.roomId);
-                      onCloseNarrow();
-                    }}
-                  >
-                    <span className="ta-room-hash" aria-hidden="true">#</span>
-                    <span className="ta-room-name">{item.name}</span>
-                    {item.closedAt !== null && <Tag tone="neutral">{t('sidebar.closedBadge')}</Tag>}
-                    {isGuestRoom && item.closedAt === null && <Tag tone="warning">{t('sidebar.guestBadge')}</Tag>}
-                    {hasPending && <span className="ta-room-pending-dot" />}
-                    {item.circuitBrokenChainId && (
-                      <span className="ta-room-breaker-dot" title={t('room.circuitBroken')} />
-                    )}
-                    {unread > 0 && <span className="ta-room-unread">{unread > 99 ? '99+' : unread}</span>}
-                  </button>
-                );
-              })
-            )}
-          </div>
-        </section>
-      )}
-
-      {/* Row 3+: Floating Task Progress Tag Stack (or elevated floating detail card) */}
+      {/* Row 2+: ONLY Aggregated Task Progress Cards (Local Task Pool + Remote Projections + Room Tasks) */}
       {room && (
         <div
           className={`ta-float-tasks-scroll${detailActive ? ' ta-float-detail-card' : ''}`}
@@ -358,8 +430,35 @@ export function RightFloatingRail({
               </Tooltip>
             </div>
           )}
+
+          {!detailActive && activePoolCards.length > 0 && (
+            <div className="ta-pool-cards-stack" data-testid="ta-pool-cards-stack">
+              {activePoolCards.map(renderPoolCard)}
+            </div>
+          )}
+
+          {!detailActive && completedPoolCards.length > 0 && (
+            <div className="ta-pool-completed-group">
+              <button
+                type="button"
+                className="ta-pool-completed-pill"
+                data-testid="ta-pool-completed-toggle"
+                onClick={() => setCompletedPoolOpen((v) => !v)}
+              >
+                {completedPoolOpen ? <IconChevronDownOutlineRegular size={12} /> : <IconChevronRightOutlineRegular size={12} />}
+                <span>{formatTemplate(t('swarm.completedPool'), { count: completedPoolCards.length })}</span>
+              </button>
+              {completedPoolOpen && (
+                <div className="ta-pool-cards-stack">
+                  {completedPoolCards.map(renderPoolCard)}
+                </div>
+              )}
+            </div>
+          )}
+
           <TaskSpecPanel
             floatingMode
+            hasPoolTasks={activePoolCards.length > 0 || completedPoolCards.length > 0}
             creatingExternal={creatingTask}
             onCreatingChange={setCreatingTask}
             room={room}

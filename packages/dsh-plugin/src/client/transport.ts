@@ -49,6 +49,7 @@ export async function uploadAttachment(
   options?: {
     readonly width?: number;
     readonly height?: number;
+    readonly durationSec?: number;
     readonly signal?: AbortSignal;
   },
 ): Promise<RoomAttachment> {
@@ -61,6 +62,9 @@ export async function uploadAttachment(
   }
   if (options?.height && options.height > 0) {
     headers['x-tailagent-height'] = String(Math.floor(options.height));
+  }
+  if (options?.durationSec !== undefined && Number.isFinite(options.durationSec) && options.durationSec >= 0) {
+    headers['x-tailagent-duration'] = String(Math.round(options.durationSec * 100) / 100);
   }
 
   const response = await fetch(resolveApiUrl(TAILAGENT_UPLOAD_ROUTE), {
