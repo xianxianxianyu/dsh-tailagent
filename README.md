@@ -38,6 +38,10 @@
   - **Loadable TailAgent Home Workspace & DSH Left-Sidebar Sync**: Introduces a strict 3-layer boundary keeping machine-private state (`identity.json`, `tailagent.sqlite`, `blobs/`) separate from a switchable **TailAgent Home Workspace** (`AGENTS.md`, `skills/`, `memory/`, `tasks/`, `scratch/`). Freezes memory snapshots per Epoch for Prompt Cache stability, eliminates `$HOME` fallback `cwd`, auto-approves allowlisted file-only tools strictly inside same-account room `extraDirs` (never shell/bash or LAN guests), and auto-mounts the `TailAgent` folder once into DeepSeek's left workspace sidebar with zero leaked `origin: 'side'` sessions.
   - **Deterministic Composer Optical Centering & HTTP 206 Media Accuracy**: Locks single-line composer controls (`[ + ]`, `<textarea>`, `[ 发送 ]`) to `H = 32px` (`0.0px` vertical center delta) with CJK IME composition safety and paste deduplication; adds server-side magic-byte MIME sniffing (`blobs.ts`, keeping SVG/HTML `attachment` + `nosniff`), HTTP `206 Partial Content` `Range` streaming on `/api/tailagent.blob`, and inline video/audio playback with graceful error fallback.
   - **Same-Account Room Deletion & Anti-Resurrection Tombstones**: Adds `deleteRoom` (authorized across same-account devices, including already-closed rooms) and `leaveRoom` (for external/guest rooms) with atomic `room_tombstones` cleanup and anti-resurrection convergence bouncing `room.deleted` back to stale peers.
+- **4-Layer Message Rendering Engine, Studio Wave 1+2, Context Separation & Unified `TailAgentToolKernel` (`v0.8.4`)**:
+  - **4-Layer Message Rendering Engine & Studio Wave 1+2**: Adds safe declarative `ui-card` confirmation blocks (wired directly to `plan.execute`/`plan.cancel` RPC), sandboxed `html-artifact` frames, SVG sanitization, GFM table export, `Needs You` clearance queue, `Cmd+K` unified asset search, Case Law CRDT sync with secret guard, Skills LWW sync, and background Watch engine (`pr_ci` circuit breaker, `task_finish`, hygiene digest).
+  - **4-Layer Context Separation & Unified `TailAgentToolKernel`**: Consolidates Mouth onto 10 compact `ta_*` tools (`ta_workspace`, `ta_task`, `ta_session`, `ta_catalog`, `ta_caselaw`, `ta_memory`, `ta_brain_plan`, `ta_plan_execute`, `ta_room`, `ta_fleet_watch`) plus Hand-only `ta_hand_progress`, isolates Mouth as preset-free with exclusive `complete: true` `tailagent-mouth-constitution` (eliminating `dsh-cua`/`cua_run_code`, duplicate `AGENTS.md`, and `workspace-write` runtime context), enforces allowlist `setRoot` + `restrict` + `guard` on both Mouth and `DshHandRunner`, switches `AgyDirectoryRunner` to stdin NDJSON (`--input-format stream-json`), exposes ephemeral loopback `ToolKernelServer` (`/mcp` + `/call` + `tailagent-ctl.mjs`), eliminates eager full-body `SKILL.md` truncation, makes `--resume` strictly delta-only, unifies `plan.execute` into `BrainScheduler`/`HandRunner`, reconciles orphaned `busy` leases on startup, fixes Mouth self-echo, strips `[TAILAGENT_*]` markers from `lastSummary`, and deduplicates Case Law hit counts.
+  - **Measured Context Reduction (2-Scenario `dsh 0.3.0-rc.3` Capture Audit)**: Mouth Turn 1 dropped **21,317t → 2,709t (-87.3%)**, Mouth Turn 3 **31,620t → 6,728t (-78.7%)**, Brain `createPlan` **3,355t → 410t (-87.8%)**, Brain `revisePlan` (`--resume`) **1,630t → 80t (-95.1%)**, Hand `--resume` **1,126t → 30t (-97.3%)**, and total scenario A+B tokens **297,163t → 41,186t (-86.1%)** with byte-identical L1 prefix stability.
 
 ## Architecture
 
@@ -81,12 +85,12 @@ packages/dsh-plugin (dsh-tailagent)   # Dual-face dsh Cordis bundle wrapper (pub
 
 ## Install
 
-No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.8.3.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
+No compiler, `node-gyp`, or macOS binaries are required. `dsh-tailagent-0.8.4.tgz` contains both the Node Host bundle (`lib/index.js`) and the browser Client bundle (`lib/client.js`) with zero native dependencies.
 
 ### `dsh web` profile (Ubuntu Linux & macOS)
 
 ```sh
-dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.3/dsh-tailagent-0.8.3.tgz
+dsh plugin --profile web add https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.4/dsh-tailagent-0.8.4.tgz
 ```
 
 Or using the helper script:
@@ -109,7 +113,7 @@ The `dsh` CLI intentionally reserves the `desktop` profile for the Electron app 
 2. Go to **Plugins** in the left sidebar → **Add plugin**.
 3. Paste the release tarball URL (or a local `.tgz` path):
    ```text
-   https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.3/dsh-tailagent-0.8.3.tgz
+   https://github.com/xianxianxianyu/tailagent/releases/download/v0.8.4/dsh-tailagent-0.8.4.tgz
    ```
 4. Enable **TailAgent** — it appears immediately in the left sidebar next to Plugins and Tasks.
 
@@ -120,7 +124,7 @@ git clone https://github.com/xianxianxianyu/tailagent.git
 cd tailagent
 pnpm install
 pnpm run pack:plugin
-dsh plugin --profile web add ./dist/dsh-tailagent-0.8.3.tgz
+dsh plugin --profile web add ./dist/dsh-tailagent-0.8.4.tgz
 ```
 
 ## Open the In-App Chatroom
@@ -203,7 +207,7 @@ When `ctx.tools` is available, TailAgent registers 8 tools:
 
 ## Two-Node Verification (`mac-mini` ↔ `moyu`)
 
-1. Install `dsh-tailagent-0.8.3.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
+1. Install `dsh-tailagent-0.8.4.tgz` on both `mac-mini` (macOS Desktop or Web) and `moyu` (Ubuntu Linux `dsh web` / Desktop).
 2. Ensure TCP port `7420` (or your configured `TAILAGENT_PORT`) is reachable over Tailnet or LAN (`sudo ufw allow in on tailscale0 to any port 7420 proto tcp` if `ufw` is active on Ubuntu).
 3. Start `dsh` on both machines with distinct handles, e.g.:
    - Mac mini: `TAILAGENT_AGENT_HANDLE=mac-mini dsh web` (or launch Desktop)
