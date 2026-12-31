@@ -49,6 +49,7 @@ export interface HttpPeerHandlers {
   readonly onRoomKnockStatus: (req: ReturnType<typeof parseRoomKnockStatusRequest> & object) => Promise<unknown>;
   readonly onTailnetMatch: (req: ReturnType<typeof parseTailnetMatchRequest> & object, remoteIp: string, remotePort: number) => Promise<unknown>;
   readonly onBlobDownload?: (req: IncomingMessage, res: ServerResponse, params: { readonly sha256: string; readonly roomId: string }) => Promise<void>;
+  readonly onStudioRpc?: (req: IncomingMessage, res: ServerResponse, rawBody: string) => Promise<void>;
   readonly onWsAuthenticated: (auth: PeerConnectionAuth) => void;
   readonly onWsDisconnected: (auth: PeerConnectionAuth) => void;
   readonly onWsFrame: (auth: PeerConnectionAuth, frame: WsFrame) => void;
@@ -1140,6 +1141,27 @@ export class PeerTransport {
           throw new TailAgentError('INVALID_REQUEST', 'Malformed Tailnet match request', 400);
         }
         sendJson(res, 200, await this.handlers.onTailnetMatch(parsed, remoteIp, remotePort));
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/tailagent-peer/studio/rpc') {
+        if (!this.handlers.onStudioRpc) {
+          sendJson(res, 404, { error: 'NOT_FOUND', message: 'Studio RPC endpoint unavailable' });
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        const maxStudioBytes = 256 * 1024;
+        for await (const chunk of req) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          total += buf.length;
+          if (total > maxStudioBytes) {
+            throw new TailAgentError('PAYLOAD_TOO_LARGE', 'Studio RPC body exceeds 256 KiB', 413);
+          }
+          chunks.push(buf);
+        }
+        const rawBody = Buffer.concat(chunks).toString('utf8');
+        await this.handlers.onStudioRpc(req, res, rawBody);
         return;
       }
 

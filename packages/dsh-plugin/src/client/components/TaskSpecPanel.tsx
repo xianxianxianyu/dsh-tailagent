@@ -981,7 +981,7 @@ export function TaskSpecPanel({
             )
           ) : (
             <>
-              {board.needsYou.length > 0 && (
+              {!floatingMode && board.needsYou.length > 0 && (
                 <section className="ta-board-section ta-board-section-needs-you" data-testid="ta-bucket-needs-you">
                   <div className="ta-board-section-head">
                     <span className="ta-board-dot-warm" aria-hidden="true" />
@@ -995,7 +995,7 @@ export function TaskSpecPanel({
 
               {board.inFlight.length > 0 && (
                 <section className="ta-board-section" data-testid="ta-bucket-in-flight">
-                  {board.needsYou.length > 0 && (
+                  {!floatingMode && board.needsYou.length > 0 && (
                     <div className="ta-board-section-head">
                       {formatTemplate(t('task.bucketInFlight'), { count: board.inFlight.length })}
                     </div>

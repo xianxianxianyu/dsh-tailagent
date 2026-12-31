@@ -1,3 +1,5 @@
+import type { TaskProjectionTelemetry, TaskRuntimeTelemetry } from './task-telemetry.ts';
+
 export type PeerId = string & { readonly __brand: 'PeerId' };
 export type RoomId = string & { readonly __brand: 'RoomId' };
 export type MessageId = string & { readonly __brand: 'MessageId' };
@@ -1178,6 +1180,7 @@ export interface TaskPoolProjection {
   readonly planSteps: readonly TaskPlanStep[];
   readonly lastSummary: string;
   readonly updatedAt: number;
+  readonly telemetry?: TaskProjectionTelemetry;
 }
 
 export interface Room {
@@ -1384,6 +1387,111 @@ export interface AgentStatusEvent {
   readonly trace?: AgentExecutionTrace;
 }
 
+export type CaseLawStatus = 'active' | 'promoted' | 'archived';
+
+export interface CaseLawRecord {
+  readonly id: string;
+  readonly scope: string;
+  readonly hits: number;
+  readonly status: CaseLawStatus;
+  readonly updatedAt: string;
+  readonly trigger: string;
+  readonly wrongMove: string;
+  readonly ruling: string;
+  readonly evidence: string;
+  readonly promotionCandidate: boolean;
+  readonly filePath?: string;
+}
+
+export interface ContextOrchestrationSummary {
+  readonly constitutionTokens: number;
+  readonly constitutionBudget: number;
+  readonly epochFrozen: boolean;
+  readonly skillsCount: number;
+  readonly activeCaseLawCount: number;
+  readonly promotionCandidateCount: number;
+  readonly activeCases: readonly CaseLawRecord[];
+}
+
+export type ContextPointerKind = 'node_memory' | 'room_memory' | 'task' | 'file';
+
+export interface ContextPointer {
+  readonly kind: ContextPointerKind;
+  readonly path: string;
+  readonly note?: string;
+}
+
+export interface ContextEnvelope {
+  readonly verbatimUserMessages: readonly string[];
+  readonly targetRepo?: string;
+  readonly targetWorkDir: string;
+  readonly contextPointers: readonly ContextPointer[];
+  readonly mouthChecklist?: readonly string[];
+  readonly requestedSkills?: readonly string[];
+}
+
+export interface BrainPlanSpec {
+  readonly title: string;
+  readonly summary: string;
+  readonly goals: readonly string[];
+  readonly scopeItems: readonly string[];
+  readonly acceptance: readonly string[];
+}
+
+export interface BrainTechnicalPlacement {
+  readonly action: 'reuse' | 'create';
+  readonly taskId?: string;
+  readonly workDir: string;
+  readonly branchHint?: string | null;
+  readonly reason: string;
+}
+
+export interface BrainTechnicalPlan {
+  readonly targetFiles: readonly string[];
+  readonly steps: readonly string[];
+  readonly invariants: readonly string[];
+  readonly risks: readonly string[];
+  readonly placement: BrainTechnicalPlacement;
+}
+
+export interface BrainPlanArtifact {
+  readonly planId: string;
+  readonly roomId?: RoomId;
+  readonly revision: number;
+  readonly planHash: string;
+  readonly planningSessionId: string | null;
+  readonly targetRepo: string;
+  readonly targetWorkDir: string;
+  readonly repoSlug: string;
+  readonly envelope: ContextEnvelope;
+  readonly spec: BrainPlanSpec;
+  readonly plan: BrainTechnicalPlan;
+  readonly injectedCaseLawIds: readonly string[];
+  readonly mountedSkillSlugs: readonly string[];
+  readonly status: 'draft' | 'executed' | 'cancelled';
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly lastExecution?: {
+    readonly taskId: string;
+    readonly placementOutcome: 'reused_task' | 'created_task' | 'fallback_new_task';
+    readonly executedAt: number;
+    readonly auditNote?: string;
+  };
+}
+
+export interface BrainPlanExecutionResult {
+  readonly planId: string;
+  readonly planHash: string;
+  readonly revision: number;
+  readonly taskId: string;
+  readonly placementOutcome: 'reused_task' | 'created_task' | 'fallback_new_task';
+  readonly reusedSession: boolean;
+  readonly reuseDecision: LocalTaskReuseDecision;
+  readonly auditNote?: string;
+  readonly summary: string;
+  readonly markdownPath: string;
+}
+
 export interface HomeWorkspaceStatus {
   readonly path: string;
   readonly defaultPath: string;
@@ -1398,6 +1506,7 @@ export interface HomeWorkspaceStatus {
   readonly autoApproveBoundWorkspaceFiles: boolean;
   readonly syncHomeWorkspaceToDshSidebar: boolean;
   readonly dshSidebarWorkspaceId: string | null;
+  readonly contextOrchestration?: ContextOrchestrationSummary;
 }
 
 export interface HomeWorkspaceMemorySnapshot {
@@ -1434,6 +1543,78 @@ export interface RoomWakeEpochRecord {
 export function formatRoomWakeSessionId(roomId: RoomId, epoch: number): string {
   const safeEpoch = Number.isInteger(epoch) && epoch >= 1 ? epoch : 1;
   return `tailagent-${roomId}-e${safeEpoch}`;
+}
+
+export interface UiCardSubmissionRecord {
+  readonly roomId: RoomId;
+  readonly cardKey: string;
+  readonly messageId: MessageId;
+  readonly cardIndex: number;
+  readonly submittedByPeerId: PeerId;
+  readonly submittedByName: string;
+  readonly submittedAt: number;
+  readonly summary: string;
+  readonly payloadJson: string;
+}
+
+export interface AssetSyncStatus {
+  readonly connectedSameAccountPeers: number;
+  readonly lastSyncedAt: number | null;
+  readonly lastSyncSummary: string | null;
+  readonly syncedCaseFiles: number;
+  readonly syncedSkillFiles: number;
+}
+
+export type StudioWatchKind = 'pr_ci' | 'task_finish' | 'schedule';
+export type StudioWatchStatus = 'active' | 'paused' | 'triggered' | 'completed' | 'error';
+
+export function isStudioWatchKind(value: unknown): value is StudioWatchKind {
+  return value === 'pr_ci' || value === 'task_finish' || value === 'schedule';
+}
+
+export interface StudioWatchRecord {
+  readonly watchId: string;
+  readonly kind: StudioWatchKind;
+  readonly name: string;
+  readonly status: StudioWatchStatus;
+  readonly roomId: RoomId | null;
+  readonly taskId: string | null;
+  readonly workDir: string | null;
+  readonly prRef: string | null;
+  readonly intervalMs: number;
+  readonly preset: 'workspace_hygiene' | null;
+  readonly autoFixPrompt: string | null;
+  readonly maxAttempts: number;
+  readonly attempts: number;
+  readonly lastCheckedAt: number | null;
+  readonly lastTriggeredAt: number | null;
+  readonly lastStatusText: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface StudioWatchAlert {
+  readonly alertId: string;
+  readonly watchId: string;
+  readonly kind: StudioWatchKind;
+  readonly severity: 'info' | 'warning' | 'error';
+  readonly title: string;
+  readonly detail: string;
+  readonly roomId?: RoomId;
+  readonly taskId?: string;
+  readonly createdAt: number;
+  readonly resolvedAt: number | null;
+}
+
+export interface BrainPlanSummary {
+  readonly planId: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly targetRepo: string;
+  readonly status: 'draft' | 'executed' | 'cancelled';
+  readonly revision: number;
+  readonly roomId?: RoomId;
+  readonly updatedAt: number;
 }
 
 export type TailAgentEvent =
@@ -1478,6 +1659,14 @@ export type TailAgentEvent =
       readonly entries: readonly LocalTaskPoolEntry[];
       readonly remoteProjections: readonly TaskPoolProjection[];
     }
+  | { readonly type: 'task.telemetry'; readonly telemetry: TaskRuntimeTelemetry }
+  | { readonly type: 'ui_card.submitted'; readonly submission: UiCardSubmissionRecord }
+  | { readonly type: 'assets.synced'; readonly status: AssetSyncStatus }
+  | {
+      readonly type: 'watches.updated';
+      readonly watches: readonly StudioWatchRecord[];
+      readonly alerts: readonly StudioWatchAlert[];
+    }
   | { readonly type: 'fleet.updated'; readonly fleet: FleetSnapshot }
   | { readonly type: 'maintenance.updated'; readonly audits: readonly MaintenanceAuditRecord[] };
 
@@ -1506,6 +1695,12 @@ export interface TailAgentStateSnapshot {
   readonly ephemeralBoards: readonly Room[];
   readonly localTaskPool: readonly LocalTaskPoolEntry[];
   readonly remoteTaskProjections: readonly TaskPoolProjection[];
+  readonly taskTelemetryById?: Readonly<Record<string, TaskRuntimeTelemetry>>;
+  readonly uiCardSubmissionsByRoom?: Readonly<Record<string, readonly UiCardSubmissionRecord[]>>;
+  readonly assetSync?: AssetSyncStatus;
+  readonly studioWatches?: readonly StudioWatchRecord[];
+  readonly watchAlerts?: readonly StudioWatchAlert[];
+  readonly brainPlans?: readonly BrainPlanSummary[];
   readonly roomWakeEpochs: Readonly<Record<string, RoomWakeEpochRecord>>;
   readonly homeWorkspace: HomeWorkspaceStatus;
   readonly nodeSettings: NodeAgentSettings;

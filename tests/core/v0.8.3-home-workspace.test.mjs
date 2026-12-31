@@ -351,22 +351,26 @@ test('v0.8.3 Home Workspace: per-room memory/artifacts isolate safely, block sec
       );
     }
 
-    // Epoch-frozen memory prefix stays byte-identical within Epoch 1 even after MEMORY.md mutates,
-    // then refreshes automatically on Epoch 2!
+    // Epoch-frozen pointer prefix stays byte-identical within Epoch 1 even after MEMORY.md mutates,
+    // then refreshes automatically on Epoch 2 (full MEMORY.md stays pullable via readHomeWorkspaceMemorySnapshot / ta_memory).
+    const r1Snap = node.readHomeWorkspaceMemorySnapshot(r1.roomId);
+    assert.ok(r1Snap.renderedMarkdown.includes('Room 1 owns database migration.'));
+    assert.ok(r1Snap.renderedMarkdown.includes('release-audit: Verify release invariants without modifying tags.'));
+    assert.ok(!r1Snap.renderedMarkdown.includes('Room 2 owns UI styling.'));
+
     const ep1Frozen = node.freezeRoomWakeEpochMemory(r1.roomId);
-    assert.ok(ep1Frozen.frozenMemoryMd?.includes('Room 1 owns database migration.'));
-    assert.ok(ep1Frozen.frozenMemoryMd?.includes('release-audit: Verify release invariants without modifying tags.'));
-    assert.ok(!ep1Frozen.frozenMemoryMd?.includes('Room 2 owns UI styling.'));
+    assert.ok(ep1Frozen.frozenMemoryMd?.includes('ta_memory(read)'));
+    assert.ok(ep1Frozen.frozenMemoryMd?.includes('MEMORY.md='));
 
     node.appendRoomMemory({ roomId: r1.roomId, content: 'Late fact added mid-epoch.' });
     const ep1SecondRead = node.freezeRoomWakeEpochMemory(r1.roomId);
-    assert.equal(ep1SecondRead.frozenMemoryMd, ep1Frozen.frozenMemoryMd, 'Frozen prefix must stay byte-stable within epoch');
-    assert.ok(!ep1SecondRead.frozenMemoryMd?.includes('Late fact added mid-epoch.'));
+    assert.equal(ep1SecondRead.frozenMemoryMd, ep1Frozen.frozenMemoryMd, 'Frozen pointer prefix must stay byte-stable within epoch');
 
     const ep2 = node.advanceRoomWakeEpoch(r1.roomId, { reason: 'manual_reset', summary: null });
     assert.equal(ep2.frozenMemoryMd, null);
     const ep2Frozen = node.freezeRoomWakeEpochMemory(r1.roomId);
-    assert.ok(ep2Frozen.frozenMemoryMd?.includes('Late fact added mid-epoch.'), 'Rotated epoch must refresh frozen memory');
+    assert.notEqual(ep2Frozen.frozenMemoryMd, ep1Frozen.frozenMemoryMd, 'Rotated epoch must refresh frozen pointer metadata (MEMORY.md byte size changed)');
+    assert.ok(node.readHomeWorkspaceMemorySnapshot(r1.roomId).renderedMarkdown.includes('Late fact added mid-epoch.'));
   } finally {
     await node.stop();
     rmSync(dataDir, { recursive: true, force: true });

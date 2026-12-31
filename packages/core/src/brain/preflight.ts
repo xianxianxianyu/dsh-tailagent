@@ -1,5 +1,9 @@
+import { formatCaseLawHintsForBrain, retrieveCaseLaw } from '../case-law.ts';
+import { formatSkillsIndexForMouth, scanWorkspaceSkillsIndex } from '../skills-index.ts';
+import type { ToolKernelHandle } from '../tool-kernel-server.ts';
 import { makeHandSessionId } from '../workspace-store.ts';
 import {
+  deriveProjectSlug,
   isRecord,
   type HandSessionRecord,
   type PlaybookDetail,
@@ -62,6 +66,7 @@ export interface BrainPreflightInput {
   readonly projectWorkspaces: readonly WorkspaceRecord[];
   readonly candidateSessions: readonly HandSessionRecord[];
   readonly brainModel: string;
+  readonly homeWorkspacePath?: string;
   readonly signal: AbortSignal;
 }
 
@@ -217,16 +222,49 @@ function buildPreflightPrompt(input: BrainPreflightInput): string {
     parts.push(
       '',
       `## Previous Revision (rev ${input.previousRevision.rev})`,
-      input.previousRevision.specMarkdown.slice(0, 2_000),
+      input.previousRevision.changeNote ?? input.previousRevision.specMarkdown.slice(0, 600),
     );
   }
 
-  if (input.playbook?.markdown) {
+  if (input.playbook) {
+    const pbMeta = [
+      `slug=${input.playbook.name}`,
+      `mode=${input.playbook.classification.mutationMode}`,
+      `wsPolicy=${input.playbook.classification.workspacePolicy}`,
+      `sessionPolicy=${input.playbook.classification.sessionPolicy}`,
+      `totalChars=${input.playbook.markdown.length}`,
+      `summary=${input.playbook.summary || '(pull via ta_catalog read)'}`,
+    ].join(' | ');
     parts.push(
       '',
-      `## Playbook (${input.playbook.name})`,
-      input.playbook.markdown.slice(0, 3_000),
+      '## Playbook Pointer (pull full pages via ta_catalog read — no silent truncation)',
+      `- ${pbMeta}`,
     );
+  }
+
+  if (input.homeWorkspacePath) {
+    const repoSlug = deriveProjectSlug(input.project);
+    const query = `${input.task.title} ${input.task.playbookName} ${input.revision.specMarkdown.slice(0, 600)}`;
+    const cases = retrieveCaseLaw({
+      homePath: input.homeWorkspacePath,
+      repoSlug,
+      query,
+      limit: 4,
+      incrementHits: true,
+      dedupKey: input.task.taskId,
+    });
+    const caseLawHints = formatCaseLawHintsForBrain(cases);
+    if (caseLawHints) {
+      parts.push('', caseLawHints);
+    }
+    const skillsIdx = scanWorkspaceSkillsIndex(input.homeWorkspacePath).slice(0, 10);
+    if (skillsIdx.length > 0) {
+      parts.push(
+        '',
+        '## Skills Index (pull full via ta_catalog read)',
+        formatSkillsIndexForMouth(skillsIdx),
+      );
+    }
   }
 
   parts.push(
@@ -253,10 +291,18 @@ function buildPreflightPrompt(input: BrainPreflightInput): string {
 export class AgyBrainPreflightRunner implements BrainPreflightRunner {
   private readonly runner: HandRunner;
   private readonly timeoutSeconds: number;
+  private readonly mintToolHandle?: (ctx: { readonly role: 'brain-ro'; readonly roomId?: import('../types.ts').RoomId; readonly taskId?: import('../types.ts').TaskId }) => ToolKernelHandle | null;
 
-  constructor(options: { readonly runner: HandRunner; readonly timeoutSeconds?: number }) {
+  constructor(options: {
+    readonly runner: HandRunner;
+    readonly timeoutSeconds?: number;
+    readonly mintToolHandle?: (ctx: { readonly role: 'brain-ro'; readonly roomId?: import('../types.ts').RoomId; readonly taskId?: import('../types.ts').TaskId }) => ToolKernelHandle | null;
+  }) {
     this.runner = options.runner;
     this.timeoutSeconds = options.timeoutSeconds ?? 180;
+    if (options.mintToolHandle) {
+      this.mintToolHandle = options.mintToolHandle;
+    }
   }
 
   async plan(input: BrainPreflightInput): Promise<{
@@ -265,53 +311,64 @@ export class AgyBrainPreflightRunner implements BrainPreflightRunner {
     readonly fallbackReason?: string;
   }> {
     const ephemeralId = makeHandSessionId();
-    const res = await this.runner.runTurn(
-      {
-        handSessionId: ephemeralId,
-        taskId: input.task.taskId,
-        workspacePath: input.workspace.path,
-        model: input.brainModel,
-        mode: 'plan',
-        sandbox: true,
-        dangerouslySkipPermissions: false,
-        jsonSchema: BRAIN_EXECUTION_PLAN_JSON_SCHEMA,
-        timeoutSeconds: this.timeoutSeconds,
-        prompt: buildPreflightPrompt(input),
-        signal: input.signal,
-      },
-      () => {},
-    );
+    const toolHandle = this.mintToolHandle?.({
+      role: 'brain-ro',
+      roomId: input.task.roomId,
+      taskId: input.task.taskId,
+    }) ?? null;
+    try {
+      const res = await this.runner.runTurn(
+        {
+          handSessionId: ephemeralId,
+          taskId: input.task.taskId,
+          workspacePath: input.workspace.path,
+          model: input.brainModel,
+          mode: 'plan',
+          sandbox: true,
+          dangerouslySkipPermissions: false,
+          jsonSchema: BRAIN_EXECUTION_PLAN_JSON_SCHEMA,
+          timeoutSeconds: this.timeoutSeconds,
+          ...(input.homeWorkspacePath ? { addDirs: [input.homeWorkspacePath] } : {}),
+          ...(toolHandle ? { env: toolHandle.env } : {}),
+          prompt: buildPreflightPrompt(input),
+          signal: input.signal,
+        },
+        () => {},
+      );
 
-    if (res.status === 'stopped' || input.signal.aborted) {
-      throw new Error('Brain preflight aborted');
-    }
-
-    if (res.status !== 'completed') {
-      return {
-        plan: buildDeterministicFallbackPlan(input),
-        fallbackUsed: true,
-        fallbackReason: res.errorMessage ?? 'Brain preflight exited with error',
-      };
-    }
-
-    let candidate: unknown = res.structuredOutput;
-    if (candidate === undefined && res.replyText.trim().startsWith('{')) {
-      try {
-        candidate = JSON.parse(res.replyText.trim());
-      } catch {
-        candidate = undefined;
+      if (res.status === 'stopped' || input.signal.aborted) {
+        throw new Error('Brain preflight aborted');
       }
-    }
 
-    const parsed = parseProposedBrainPlan(candidate);
-    if (!parsed) {
-      return {
-        plan: buildDeterministicFallbackPlan(input),
-        fallbackUsed: true,
-        fallbackReason: 'Brain preflight did not return valid structured Execution Plan JSON',
-      };
-    }
+      if (res.status !== 'completed') {
+        return {
+          plan: buildDeterministicFallbackPlan(input),
+          fallbackUsed: true,
+          fallbackReason: res.errorMessage ?? 'Brain preflight exited with error',
+        };
+      }
 
-    return { plan: parsed, fallbackUsed: false };
+      let candidate: unknown = res.structuredOutput;
+      if (candidate === undefined && res.replyText.trim().startsWith('{')) {
+        try {
+          candidate = JSON.parse(res.replyText.trim());
+        } catch {
+          candidate = undefined;
+        }
+      }
+
+      const parsed = parseProposedBrainPlan(candidate);
+      if (!parsed) {
+        return {
+          plan: buildDeterministicFallbackPlan(input),
+          fallbackUsed: true,
+          fallbackReason: 'Brain preflight did not return valid structured Execution Plan JSON',
+        };
+      }
+
+      return { plan: parsed, fallbackUsed: false };
+    } finally {
+      toolHandle?.revoke();
+    }
   }
 }

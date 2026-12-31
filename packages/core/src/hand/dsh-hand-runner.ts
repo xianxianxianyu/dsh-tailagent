@@ -1,6 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { HandSessionId } from '../types.ts';
+import type { AgyTokenUsage } from './agy-protocol.ts';
 import type { HandEvent, HandLaunchSpec, HandRunner, HandTurnResult } from './runner.ts';
 
 export interface DshHandExecutionRequest {
@@ -20,6 +21,7 @@ export interface DshHandExecutionResult {
   readonly replyText: string;
   readonly errorMessage?: string;
   readonly structuredOutput?: unknown;
+  readonly usage?: AgyTokenUsage;
   readonly numTurns?: number;
 }
 
@@ -102,6 +104,7 @@ export class DshHandRunner implements HandRunner {
         ...(result.errorMessage !== undefined ? { errorMessage: result.errorMessage } : {}),
         exitCode: result.status === 'completed' ? 0 : 1,
         ...(result.structuredOutput !== undefined ? { structuredOutput: result.structuredOutput } : {}),
+        ...(result.usage !== undefined ? { usage: result.usage } : {}),
         durationMs,
         ...(result.numTurns !== undefined ? { numTurns: result.numTurns } : {}),
       };

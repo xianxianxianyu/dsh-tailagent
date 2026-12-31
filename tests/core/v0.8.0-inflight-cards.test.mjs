@@ -199,8 +199,8 @@ test('v0.8.0 BrainScheduler supports builder self-updates AND automatic fallback
           durationMs: 100,
         };
       }
-      // Hand 2: emits explicit [TAILAGENT_STATUS] + step summary — subsequent generic tool_result must NOT clobber it!
-      assert.ok(spec.prompt.includes('TAILAGENT_STATUS'), 'Hand brief must teach TAILAGENT_STATUS marker');
+      // Hand 2: emits explicit [TAILAGENT_STATUS] + step summary (legacy parser fallback) — subsequent generic tool_result must NOT clobber it!
+      assert.ok(spec.prompt.includes('ta_hand_progress'), 'Hand brief must point to ta_hand_progress tool');
       clock += 3_000;
       onEvent({
         kind: 'text_delta',

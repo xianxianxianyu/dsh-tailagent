@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   IconInfoOutlineRegular,
   IconSettingsOutlineRegular,
@@ -35,6 +35,16 @@ import {
   RemoveRoomModal,
   type RoomPeerSelection,
 } from './Modals.tsx';
+import {
+  aggregateNeedsYouItems,
+  dispatchNeedsYouNotifications,
+  readDesktopNotificationEnabled,
+  type NeedsYouItem,
+  type NotificationDispatcherState,
+} from '../studio/needs-you.ts';
+import { buildStudioCommandIndex, type CommandPaletteItem } from '../studio/command-search.ts';
+import { CommandPaletteModal } from './CommandPaletteModal.tsx';
+import { RecordCaseLawPopover, type RecordCaseLawDraft } from './RecordCaseLawPopover.tsx';
 import { RightFloatingRail } from './RightFloatingRail.tsx';
 import { SettingsView } from './SettingsView.tsx';
 import { TaskPoolDetailModal, type TaskPoolInspectTarget } from './TaskPoolDetailModal.tsx';
@@ -97,7 +107,222 @@ export function TailAgentApp({
   });
   const [dismatchTarget, setDismatchTarget] = useState<{ peerId: string; name: string } | null>(null);
   const [mentionReq, setMentionReq] = useState<{ handle: string; seq: number } | null>(null);
+  const [insertDraftTextReq, setInsertDraftTextReq] = useState<{ text: string; nonce: number } | null>(null);
+  const [jumpToMessageReq, setJumpToMessageReq] = useState<{ roomId: string; seq: number; nonce: number } | null>(null);
   const [inspectTarget, setInspectTarget] = useState<TaskPoolInspectTarget | null>(null);
+  const [cmdkOpen, setCmdkOpen] = useState(false);
+  const [quickCaseLawOpen, setQuickCaseLawOpen] = useState(false);
+  const [settingsFocusSection, setSettingsFocusSection] = useState<'caselaw' | 'watches' | null>(null);
+  const [needsYouTick, setNeedsYouTick] = useState(() => Date.now());
+  const [uiCardSyncTick, setUiCardSyncTick] = useState(0);
+  const notifyStateRef = useRef<NotificationDispatcherState>({ initialized: false, notifiedIds: new Set() });
+
+  useEffect(() => {
+    const onGlobalKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setCmdkOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNeedsYouTick(Date.now()), 15_000);
+    const onUiCardChanged = () => setUiCardSyncTick((n) => n + 1);
+    window.addEventListener('tailagent:uicard-submitted', onUiCardChanged);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('tailagent:uicard-submitted', onUiCardChanged);
+    };
+  }, []);
+
+  const needsYouItems = useMemo<readonly NeedsYouItem[]>(() => {
+    void uiCardSyncTick;
+    return aggregateNeedsYouItems({
+      snapshot: state.snapshot,
+      messagesByRoom: state.messagesByRoom,
+      agentStatusesByRoom: state.agentStatusesByRoom,
+      nowMs: needsYouTick,
+    });
+  }, [state.snapshot, state.messagesByRoom, state.agentStatusesByRoom, needsYouTick, uiCardSyncTick]);
+
+  useEffect(() => {
+    dispatchNeedsYouNotifications({
+      items: needsYouItems,
+      enabled: readDesktopNotificationEnabled(),
+      state: notifyStateRef.current,
+    });
+  }, [needsYouItems]);
+
+  const handleJumpToMessage = useCallback((roomId: string, seq: number) => {
+    store.selectRoom(roomId);
+    store.setActiveView('rooms');
+    setJumpToMessageReq((prev) => ({ roomId, seq, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, [store]);
+
+  const handleSelectPlanTask = useCallback((roomId: string, taskId: string) => {
+    store.selectRoom(roomId);
+    store.selectTask(roomId, taskId);
+    store.openRightDrawer();
+    store.setActiveView('rooms');
+  }, [store]);
+
+  const defaultCaseLawScope = useMemo(() => {
+    const defaultBinding = roomWorkspaces.find((b) => b.isDefault) ?? roomWorkspaces[0];
+    if (!defaultBinding) return 'global';
+    const clean = defaultBinding.projectName
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    return clean || 'global';
+  }, [roomWorkspaces]);
+
+  const handleRecordCaseLaw = useCallback(async (draft: RecordCaseLawDraft) => {
+    const rec = await store.recordCaseLaw(draft);
+    store.showToast(formatTemplate(t('caseLaw.toastRecorded'), { id: rec.id }), 'success');
+  }, [store, t]);
+
+  const handleSyncAssetsNow = useCallback(async () => {
+    try {
+      const status = await store.syncAssetsNow();
+      store.showToast(
+        formatTemplate(t('assetSync.toastSynced'), { summary: status.lastSyncSummary ?? 'ok' }),
+        'success',
+      );
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }, [store, t]);
+
+  const commandItems = useMemo(
+    () =>
+      buildStudioCommandIndex({
+        snapshot: state.snapshot,
+        playbooks: state.playbooks,
+        messagesByRoom: state.messagesByRoom,
+        labels: {
+          actionNewTask: t('cmdk.actionNewTask'),
+          actionRecordCase: t('cmdk.actionRecordCase'),
+          actionNewWatch: t('cmdk.actionNewWatch'),
+          actionSyncAssets: t('cmdk.actionSyncAssets'),
+          actionOpenSettings: t('cmdk.actionOpenSettings'),
+          promoBadge: t('settings.ctxOrchPromoTag'),
+          quickActionBadge: t('cmdk.quickActionBadge'),
+        },
+      }),
+    [state.snapshot, state.playbooks, state.messagesByRoom, t],
+  );
+
+  const handleSelectCommandItem = useCallback((item: CommandPaletteItem) => {
+    setCmdkOpen(false);
+    const payload = item.payload;
+    if (payload.kind === 'local_pool') {
+      setInspectTarget({ kind: 'local', entry: payload.entry });
+      return;
+    }
+    if (payload.kind === 'remote_pool') {
+      setInspectTarget({ kind: 'remote', projection: payload.projection });
+      return;
+    }
+    if (payload.kind === 'room_task') {
+      const ws = payload.task.workspaceId
+        ? state.snapshot?.workspaces.find((w) => w.workspaceId === payload.task.workspaceId)
+        : undefined;
+      setInspectTarget({
+        kind: 'room_task',
+        task: payload.task,
+        ...(ws ? { workDirLabel: ws.path, branch: ws.branch } : {}),
+      });
+      return;
+    }
+    if (payload.kind === 'plan') {
+      if (payload.plan.roomId) {
+        store.selectRoom(payload.plan.roomId);
+      }
+      store.setActiveView('rooms');
+      return;
+    }
+    if (payload.kind === 'case_law') {
+      setSettingsFocusSection('caselaw');
+      store.setSettingsTab('workspace');
+      store.setActiveView('settings');
+      return;
+    }
+    if (payload.kind === 'watch') {
+      setSettingsFocusSection('watches');
+      store.setSettingsTab('workspace');
+      store.setActiveView('settings');
+      return;
+    }
+    if (payload.kind === 'artifact') {
+      handleJumpToMessage(payload.roomId, payload.messageSeq);
+      return;
+    }
+    if (payload.kind === 'skill') {
+      store.setActiveView('rooms');
+      setInsertDraftTextReq((prev) => ({ text: `/${payload.slug} `, nonce: (prev?.nonce ?? 0) + 1 }));
+      return;
+    }
+    if (payload.kind === 'action') {
+      if (payload.actionId === 'open_settings') {
+        store.setActiveView('settings');
+      } else if (payload.actionId === 'sync_assets') {
+        void handleSyncAssetsNow();
+      } else if (payload.actionId === 'new_watch') {
+        setSettingsFocusSection('watches');
+        store.setSettingsTab('workspace');
+        store.setActiveView('settings');
+      } else if (payload.actionId === 'record_case_law') {
+        setQuickCaseLawOpen(true);
+      } else if (payload.actionId === 'new_task') {
+        store.setActiveView('rooms');
+        setInsertDraftTextReq((prev) => ({ text: '/feature-delivery ', nonce: (prev?.nonce ?? 0) + 1 }));
+      }
+    }
+  }, [state.snapshot, store, handleJumpToMessage, handleSyncAssetsNow]);
+
+  const handleOpenWatchAlert = useCallback((item: Extract<NeedsYouItem, { readonly kind: 'watch_alert' }>) => {
+    setSettingsFocusSection('watches');
+    store.setSettingsTab('workspace');
+    store.setActiveView('settings');
+    void store.resolveStudioWatchAlert(item.alertId).catch(() => {});
+  }, [store]);
+
+  const handleOpenNeedsYouTask = useCallback((item: Extract<NeedsYouItem, { readonly kind: 'task_stale' | 'task_blocked' }>) => {
+    const snap = state.snapshot;
+    if (!snap) return;
+    if (item.source === 'local_pool') {
+      const entry = snap.localTaskPool.find((e) => e.taskId === item.taskId);
+      if (entry) {
+        setInspectTarget({ kind: 'local', entry });
+        return;
+      }
+    }
+    if (item.source === 'remote_pool') {
+      const proj = snap.remoteTaskProjections.find(
+        (p) => p.taskId === item.taskId && (!item.peerId || p.ownerPeerId === item.peerId),
+      );
+      if (proj) {
+        setInspectTarget({ kind: 'remote', projection: proj });
+        return;
+      }
+    }
+    if (item.source === 'room_task' && item.roomId) {
+      const roomTask = (snap.tasksByRoom[item.roomId] ?? []).find((tk) => tk.taskId === item.taskId);
+      if (roomTask) {
+        const ws = roomTask.workspaceId ? snap.workspaces.find((w) => w.workspaceId === roomTask.workspaceId) : undefined;
+        setInspectTarget({
+          kind: 'room_task',
+          task: roomTask,
+          ...(ws ? { workDirLabel: ws.path, branch: ws.branch } : {}),
+        });
+        return;
+      }
+    }
+  }, [state.snapshot]);
 
   const requestMention = useCallback((handle: string) => {
     setMentionReq((prev) => ({ handle, seq: (prev?.seq ?? 0) + 1 }));
@@ -746,7 +971,10 @@ export function TailAgentApp({
             playbookDetailByName={state.playbookDetailByName}
             playbookUsage={state.playbookUsage}
             isGuest={isGuestInActiveRoom}
+            defaultCaseLawScope={defaultCaseLawScope}
             insertMentionRequest={mentionReq}
+            insertDraftTextRequest={insertDraftTextReq}
+            jumpToMessageRequest={jumpToMessageReq}
             t={t}
             onLoadPlaybookDetail={(name) => store.loadPlaybookDetail(name)}
             onRecordPlaybookUsage={store.recordPlaybookUsage}
@@ -762,6 +990,9 @@ export function TailAgentApp({
             onDenyAgentWake={handleDenyAgentWake}
             onCopied={() => store.showToast(t('toast.copied'), 'success')}
             onSendMessage={handleSendMessage}
+            onSubmitUiCard={store.submitUiCard}
+            onDirectPlanAction={store.executeDirectPlanAction}
+            onRecordCaseLaw={handleRecordCaseLaw}
             onResetContext={handleResetContext}
             onForkToLocal={handleForkToLocal}
             onStopAgentTurn={handleStopAgentTurn}
@@ -780,6 +1011,8 @@ export function TailAgentApp({
             tasks={roomTasks}
             localTaskPool={state.snapshot?.localTaskPool ?? []}
             remoteTaskProjections={state.snapshot?.remoteTaskProjections ?? []}
+            taskTelemetryById={state.snapshot?.taskTelemetryById ?? {}}
+            needsYouItems={needsYouItems}
             selectedTaskId={selectedTaskId}
             taskDetailById={state.taskDetailById}
             playbooks={state.playbooks}
@@ -788,7 +1021,11 @@ export function TailAgentApp({
             onCloseNarrow={() => {
               if (showDrawer) store.toggleMemberDrawer();
             }}
-            onOpenSettings={() => store.setActiveView('settings')}
+            onOpenCommandPalette={() => setCmdkOpen(true)}
+            onOpenSettings={() => {
+              setSettingsFocusSection(null);
+              store.setActiveView('settings');
+            }}
             onOpenInvite={(tab = 'tailnet') => setInviteModal({ open: true, tab })}
             onMention={requestMention}
             onRequestDismatch={(peerId, name) => setDismatchTarget({ peerId, name })}
@@ -809,6 +1046,14 @@ export function TailAgentApp({
             onAddPlanStep={handleAddPlanStep}
             onTriggerBlindReview={handleTriggerBlindReview}
             onDecideToolApproval={handleDecideToolApproval}
+            onDecideWakeApproval={async (approvalId, decision) => {
+              if (decision === 'approve') await handleApproveAgentWake(approvalId);
+              else await handleDenyAgentWake(approvalId);
+            }}
+            onJumpToMessage={handleJumpToMessage}
+            onSelectPlanTask={handleSelectPlanTask}
+            onOpenNeedsYouTask={handleOpenNeedsYouTask}
+            onOpenWatchAlert={handleOpenWatchAlert}
             onExecuteTaskMerge={handleExecuteTaskMerge}
           />
         </div>
@@ -824,6 +1069,7 @@ export function TailAgentApp({
           fleet={state.fleet}
           connectionStatus={state.connectionStatus}
           playbooks={state.playbooks}
+          focusSection={settingsFocusSection}
           t={t}
           onSelectTab={store.setSettingsTab}
           onSelectRoom={store.selectRoom}
@@ -867,6 +1113,21 @@ export function TailAgentApp({
           onInspectMergeStack={handleInspectMergeStack}
           onExecuteTaskMerge={handleExecuteTaskMerge}
           onExecuteMergeStack={handleExecuteMergeStack}
+          onSyncAssetsNow={handleSyncAssetsNow}
+          onCreateWatch={async (input) => {
+            const w = await store.createStudioWatch(input);
+            store.showToast(formatTemplate(t('watches.toastCreated'), { name: w.name }), 'success');
+          }}
+          onToggleWatch={async (watchId, paused) => {
+            await store.toggleStudioWatch(watchId, paused);
+          }}
+          onDeleteWatch={async (watchId) => {
+            await store.deleteStudioWatch(watchId);
+          }}
+          onRunWatchNow={async (watchId) => {
+            const res = await store.runStudioWatchNow(watchId);
+            store.showToast(formatTemplate(t('watches.toastRan'), { detail: res.digest ?? res.watch.status }), 'info');
+          }}
           onCopied={() => store.showToast(t('toast.copied'), 'success')}
         />
       )}
@@ -954,13 +1215,80 @@ export function TailAgentApp({
         target={inspectTarget}
         ephemeralBoards={state.snapshot?.ephemeralBoards ?? []}
         taskInspectCache={state.taskPoolInspectById}
+        taskChangesCache={state.taskChangesById}
+        taskLiveTailCache={state.taskLiveTailById}
+        taskTelemetryById={state.snapshot?.taskTelemetryById ?? {}}
         boardTranscriptCache={state.boardTranscriptById}
+        selfPeerId={state.snapshot?.self.peerId ?? null}
         t={t}
         onClose={() => setInspectTarget(null)}
         onInspectTask={store.inspectTaskPoolEntry}
+        onLoadTaskChanges={store.loadTaskChanges}
+        onLoadTaskLiveTail={store.loadTaskLiveTail}
+        onContinueWithFeedback={async (input) => {
+          const res = await store.continueTaskWithFeedback(input);
+          store.showToast(t('studio.toastFeedbackSent'), 'success');
+          return res;
+        }}
+        onLandTask={async (input) => {
+          const res = await store.landTask(input);
+          store.showToast(formatTemplate(t('studio.toastLanded'), { detail: res.message }), 'success');
+          return res;
+        }}
+        onCleanupWorktree={async (input) => {
+          const res = await store.cleanupTaskWorktree(input);
+          store.showToast(t('studio.toastCleanedUp'), 'info');
+          return res;
+        }}
+        onSteerTask={async (input) => {
+          const res = await store.steerTask(input);
+          store.showToast(t('studio.toastSteerSent'), 'info');
+          return res;
+        }}
+        onStopTask={async (taskId) => {
+          if (taskId.startsWith('tsk_')) {
+            await handleStopTask(taskId);
+          }
+        }}
+        onRecordCaseLaw={handleRecordCaseLaw}
         onInspectBoard={store.inspectEphemeralBoard}
         onForceCloseBoard={handleForceCloseBoard}
       />
+
+      <CommandPaletteModal
+        open={cmdkOpen}
+        items={commandItems}
+        t={t}
+        onClose={() => setCmdkOpen(false)}
+        onSelectItem={handleSelectCommandItem}
+      />
+
+      {quickCaseLawOpen && (
+        <div
+          className="ta-cmdk-backdrop"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setQuickCaseLawOpen(false)}
+        >
+          <div className="ta-quick-caselaw-sheet" onClick={(e) => e.stopPropagation()}>
+            <RecordCaseLawPopover
+              initialDraft={{
+                scope: defaultCaseLawScope,
+                trigger: '',
+                wrongMove: '',
+                ruling: '',
+                evidence: activeRoom ? `room:${activeRoom.roomId}` : 'manual',
+              }}
+              t={t}
+              onCancel={() => setQuickCaseLawOpen(false)}
+              onSubmit={async (draft) => {
+                await handleRecordCaseLaw(draft);
+                setQuickCaseLawOpen(false);
+              }}
+            />
+          </div>
+        </div>
+      )}
 
       {state.toast && (
         <Toast

@@ -193,10 +193,13 @@ export class RoomRouter {
     const signal = roomController.signal;
 
     const lastReadSeq = this.storage.getAgentLastReadSeq(room.roomId, target.memberId);
-    const deltaMessages = this.storage.getRoomMessages(room.roomId, {
-      afterSeq: lastReadSeq,
-      throughSeq: message.seq,
-    });
+    const deltaMessages = this.storage
+      .getRoomMessages(room.roomId, {
+        afterSeq: lastReadSeq,
+        throughSeq: message.seq,
+      })
+      // Never echo an agent's own prior replies back inside its unread delta.
+      .filter((m) => !(m.senderKind === 'agent' && m.senderMemberId === target.memberId));
     const effectiveDelta = deltaMessages.length > 0 ? deltaMessages : [message];
     this.storage.setAgentLastReadSeq(room.roomId, target.memberId, message.seq, this.now());
 

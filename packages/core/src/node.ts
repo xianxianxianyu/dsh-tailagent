@@ -4,6 +4,41 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import {
+  BrainPlanningService,
+  type BrainPlanCallResult,
+  type CreateBrainPlanInput,
+  type ExecuteBrainPlanInput,
+  type PatchPlanSpecInput,
+  type ReviseBrainPlanInput,
+} from './brain-plan.ts';
+import {
+  buildWorkspaceAssetManifest,
+  mergePulledWorkspaceAssets,
+  pullWorkspaceAssets,
+  selectPathsToPullFromManifest,
+  type WorkspaceAssetFilePayload,
+  type WorkspaceAssetManifest,
+  type WorkspaceAssetPullResult,
+} from './asset-sync.ts';
+import {
+  StudioWatchEngine,
+  type CreateStudioWatchInput,
+  type PrCiProbeFn,
+} from './studio-watch.ts';
+import {
+  listCaseLaw as listHomeCaseLaw,
+  recordCaseLaw as recordHomeCaseLaw,
+  retrieveCaseLaw as retrieveHomeCaseLaw,
+  updateCaseLawStatus as updateHomeCaseLawStatus,
+  type RetrievedCaseLawEntry,
+} from './case-law.ts';
+import {
+  loadMatchedSkills as loadHomeMatchedSkills,
+  scanWorkspaceSkillsIndex as scanHomeSkillsIndex,
+  type LoadedWorkspaceSkill,
+  type WorkspaceSkillIndexEntry,
+} from './skills-index.ts';
+import {
   BlobStore,
   buildBlobRequestAuthPayload,
   contentDispositionFor,
@@ -16,6 +51,7 @@ import { SystemTailscaleClient, TailnetDiscovery, type TailscaleClient } from '.
 import {
   appendNodeMemory as appendHomeNodeMemory,
   appendRoomMemory as appendHomeRoomMemory,
+  buildMouthEpochPointers,
   ensureHomeWorkspaceStructure,
   inspectHomeWorkspaceStatus,
   readHomeWorkspaceMemorySnapshot as readHomeMemorySnapshot,
@@ -43,6 +79,22 @@ import { parsePublicNodeInfo, parseStealthHelloInfo, type WsPromotedHostPeer } f
 import { DeterministicControlShell, type StaleRecoverySummary } from './brain/control-shell.ts';
 import { AgyBrainPreflightRunner, type BrainPreflightRunner } from './brain/preflight.ts';
 import { BrainScheduler } from './brain/scheduler.ts';
+import {
+  cleanupTaskWorktree as executeCleanupTaskWorktree,
+  inspectTaskChanges as executeInspectTaskChanges,
+  landTaskBranch as executeLandTaskBranch,
+  type TaskChangesResult,
+  type TaskCleanupWorktreeResult,
+  type TaskDeliveryArtifact,
+  type TaskLandMode,
+  type TaskLandResult,
+} from './task-delivery.ts';
+import {
+  TaskTelemetryRegistry,
+  type TaskLiveTailResult,
+  type TaskRuntimeTelemetry,
+  type TaskSteerEntry,
+} from './task-telemetry.ts';
 import { CrossNodeDispatcher } from './cross-node-dispatch.ts';
 import { accumulateTaskCounts, FleetTelemetryManager } from './fleet-telemetry.ts';
 import { AgyAcpRunner } from './hand/agy-acp-runner.ts';
@@ -65,6 +117,7 @@ import {
 } from './swarm-boards.ts';
 import {
   LocalTaskPoolManager,
+  resolveGitHeadSha,
   type TaskInspectResult,
   type TaskLookupInput,
   type TaskLookupMatch,
@@ -72,9 +125,12 @@ import {
   type TaskRunInput,
   type TaskRunResult,
 } from './task-pool.ts';
+import { buildTailAgentToolKernel } from './tool-kernel.ts';
+import { ToolKernelServer, type TailAgentToolKernel } from './tool-kernel-server.ts';
 import { PeerTransport } from './transport.ts';
 import { WorkspaceManager } from './workspaces.ts';
 import {
+  canonicalJson,
   DEFAULT_NODE_AGENT_SETTINGS,
   deriveProjectSlug,
   formatEndpoint,
@@ -82,12 +138,16 @@ import {
   isChallengeId,
   isInviteId,
   isKnockId,
+  isMergeStrategy,
+  isMessageId,
   isNodePermissionPreset,
   isPeerId,
   isRecord,
   isRoomId,
   isSha256Hex,
+  isStudioWatchKind,
   isTaggedTailscaleLogin,
+  isTaskId,
   isValidAgentHandle,
   noopLogger,
   normalizeTailscaleLogin,
@@ -104,7 +164,9 @@ import {
   type AgentWakeHandler,
   type AgentWorkingStatus,
   type ApprovalId,
+  type AssetSyncStatus,
   type AuditId,
+  type BrainPlanSummary,
   type ChainId,
   type DiscoveredLanInvite,
   type DiscoveredPeer,
@@ -125,6 +187,7 @@ import {
   type MergeStackExecutionResult,
   type MergeStackInspection,
   type MergeStrategy,
+  type MessageId,
   type MergeTaskResult,
   type NodeAgentSettings,
   type PairingCodeRecord,
@@ -147,6 +210,8 @@ import {
   type RoomTombstone,
   type RoomWorkspaceBindingView,
   type StealthHelloInfo,
+  type StudioWatchAlert,
+  type StudioWatchRecord,
   type TailAgentEvent,
   type TailAgentNodeConfig,
   type TailAgentStateSnapshot,
@@ -159,6 +224,7 @@ import {
   type TaskRevisionAuthorKind,
   type TaskRevisionRecord,
   type TrustSource,
+  type UiCardSubmissionRecord,
   type WorkspaceId,
   type WorkspaceRecord,
 } from './types.ts';
@@ -167,6 +233,8 @@ export interface ExtendedTailAgentNodeConfig extends TailAgentNodeConfig {
   readonly tailscaleClient?: TailscaleClient;
   readonly handRunner?: HandRunner;
   readonly brainPreflightRunner?: BrainPreflightRunner;
+  readonly watchPrProbe?: PrCiProbeFn;
+  readonly watchMinIntervalMs?: number;
 }
 
 export type JoinLanRoomResult =
@@ -189,12 +257,29 @@ export class TailAgentNode {
   private readonly router: RoomRouter;
   private readonly rooms: RoomEngine;
   private readonly swarmBoards: SwarmBoardController;
+  readonly taskTelemetry: TaskTelemetryRegistry;
+  readonly studioWatches: StudioWatchEngine;
   private readonly taskPool: LocalTaskPoolManager;
+  private readonly usedStudioNonces = new Map<string, number>();
+  private assetSyncState: {
+    lastSyncedAt: number | null;
+    lastSyncSummary: string | null;
+    syncedCaseFiles: number;
+    syncedSkillFiles: number;
+  } = {
+    lastSyncedAt: null,
+    lastSyncSummary: null,
+    syncedCaseFiles: 0,
+    syncedSkillFiles: 0,
+  };
   private readonly playbooks: PlaybookRegistry;
   private readonly workspaceManager: WorkspaceManager;
   private readonly controlShell: DeterministicControlShell;
   private readonly handRunnerRegistry: HandRunnerRegistry;
   private readonly brainScheduler: BrainScheduler;
+  private readonly brainPlanner: BrainPlanningService;
+  readonly toolKernel: TailAgentToolKernel;
+  private readonly toolKernelServer: ToolKernelServer;
   private readonly gcAuditor: ProjectGcAuditor;
   private readonly mergeCoordinator: StackedMergeCoordinator;
   private fleetTelemetry!: FleetTelemetryManager;
@@ -332,6 +417,16 @@ export class TailAgentNode {
         onTaskUpdated: (roomId, task) => {
           this.emit({ type: 'task.updated', roomId, task });
           this.fleetTelemetry?.scheduleBroadcast();
+          if (task.status === 'completed' || task.status === 'failed' || task.status === 'merged' || task.status === 'stopped') {
+            const summaryText = task.summary ?? task.errorMessage;
+            void this.studioWatches?.notifyTaskStatus({
+              taskId: task.taskId,
+              title: task.title,
+              status: task.status,
+              ...(summaryText ? { summary: summaryText } : {}),
+              roomId,
+            }).catch(() => {});
+          }
         },
         onHandSessionUpdated: (session) => {
           this.emit({ type: 'hand_session.updated', session });
@@ -350,6 +445,13 @@ export class TailAgentNode {
     }
     const preflightRunner: BrainPreflightRunner = config.brainPreflightRunner ?? new AgyBrainPreflightRunner({
       runner: defaultHandRunner,
+      mintToolHandle: (toolCtx) => this.toolKernelServer.mintHandle(toolCtx),
+    });
+
+    this.taskTelemetry = new TaskTelemetryRegistry({
+      peerId: this.identity.peerId,
+      peerName: this.identity.agentHandle || this.identity.displayName,
+      now: this.now,
     });
 
     this.brainScheduler = new BrainScheduler({
@@ -359,13 +461,29 @@ export class TailAgentNode {
       playbooks: this.playbooks,
       preflightRunner,
       handRunnerRegistry: this.handRunnerRegistry,
+      telemetry: this.taskTelemetry,
       logger: this.logger,
       now: this.now,
       callbacks: {
         getNodeSettings: () => this.getNodeSettings(),
+        getHomeWorkspacePath: () => this.homeWorkspacePath,
+        mintToolHandle: (toolCtx) => this.toolKernelServer.mintHandle(toolCtx),
         onTaskUpdated: (roomId, task) => {
           this.emit({ type: 'task.updated', roomId, task });
           this.fleetTelemetry?.scheduleBroadcast();
+          if (task.status === 'completed' || task.status === 'failed' || task.status === 'merged' || task.status === 'stopped') {
+            const summaryText = task.summary ?? task.errorMessage;
+            void this.studioWatches?.notifyTaskStatus({
+              taskId: task.taskId,
+              title: task.title,
+              status: task.status,
+              ...(summaryText ? { summary: summaryText } : {}),
+              roomId,
+            }).catch(() => {});
+          }
+        },
+        onTaskTelemetry: (telemetry) => {
+          this.emit({ type: 'task.telemetry', telemetry });
         },
         onHandSessionUpdated: (session) => {
           this.emit({ type: 'hand_session.updated', session });
@@ -638,6 +756,7 @@ export class TailAgentNode {
           };
         },
         onBlobDownload: (req, res, params) => this.handlePeerBlobDownload(req, res, params),
+        onStudioRpc: (req, res, rawBody) => this.handlePeerStudioRpc(req, res, rawBody),
         onWsAuthenticated: (auth) => {
           if (auth.kind === 'room-guest') {
             if (this.storage.getActiveRoomGrant(auth.scopedRoomId, auth.peerId, 'guest')) {
@@ -656,6 +775,7 @@ export class TailAgentNode {
             this.fleetTelemetry.sendToPeer(auth.peerId);
             this.fleetTelemetry.requestFromPeer(auth.peerId);
             this.broadcastTaskPoolProjectionsToPeer(auth.peerId);
+            void this.syncAssetsWithPeer(auth.peerId).catch(() => {});
           }
         },
         onWsDisconnected: (auth) => {
@@ -687,6 +807,14 @@ export class TailAgentNode {
           ) {
             if (this.rooms.isSameAccountPeer(auth.peerId) && frame.projection.ownerPeerId === auth.peerId) {
               this.taskPool.recordRemoteProjection(frame.projection);
+              if (frame.projection.leaseState === 'idle' && frame.projection.turnCount > 0) {
+                void this.studioWatches?.notifyTaskStatus({
+                  taskId: frame.projection.taskId,
+                  title: frame.projection.title,
+                  status: 'completed',
+                  summary: frame.projection.lastSummary,
+                }).catch(() => {});
+              }
             }
             return;
           }
@@ -756,6 +884,7 @@ export class TailAgentNode {
         onRoomGuestRevoked: (roomId, peerId, reason) =>
           this.emit({ type: 'room.guest_revoked', roomId, peerId, reason }),
         onBoardClosed: (event) => this.emit({ type: 'board.closed', ...event }),
+        onUiCardSubmitted: (submission) => this.emit({ type: 'ui_card.submitted', submission }),
         onGuestPromotedByHost: (_roomId, hostPeer: WsPromotedHostPeer) => {
           const peer = this.pairing.pinMatchedPeer({
             peerId: hostPeer.peerId,
@@ -776,9 +905,19 @@ export class TailAgentNode {
       storage: this.storage,
       getHomeWorkspacePath: () => this.homeWorkspacePath,
       now: this.now,
+      telemetry: this.taskTelemetry,
       onTaskPoolChanged: (entries, projection) => {
         if (projection) {
           this.broadcastTaskPoolProjection(projection);
+          if (projection.leaseState === 'idle' && projection.turnCount > 0) {
+            void this.studioWatches?.notifyTaskStatus({
+              taskId: projection.taskId,
+              title: projection.title,
+              status: 'completed',
+              summary: projection.lastSummary,
+              ...(projection.boardRoomIds[0] ? { roomId: projection.boardRoomIds[0] } : {}),
+            }).catch(() => {});
+          }
         }
         this.emit({
           type: 'task_pool.updated',
@@ -786,6 +925,204 @@ export class TailAgentNode {
           remoteProjections: this.taskPool.listRemoteProjections(),
         });
       },
+    });
+
+    this.studioWatches = new StudioWatchEngine({
+      storage: this.storage,
+      getHomeWorkspacePath: () => this.homeWorkspacePath,
+      listWorkspaces: () => this.listWorkspaces(),
+      now: this.now,
+      ...(config.watchMinIntervalMs !== undefined ? { minIntervalMs: config.watchMinIntervalMs } : {}),
+      ...(config.watchPrProbe !== undefined ? { prProbe: config.watchPrProbe } : {}),
+      onWatchesUpdated: (watches, alerts) => {
+        this.emit({ type: 'watches.updated', watches, alerts });
+      },
+      onAutoFix: async ({ watch, summary, attempt }) => {
+        const promptText = `[PR/CI Auto-Fix attempt ${attempt}/${watch.maxAttempts}] ${summary}\n${watch.autoFixPrompt ?? ''}`.trim();
+        if (watch.taskId) {
+          await this.continueTaskWithFeedback({
+            taskId: watch.taskId,
+            message: promptText,
+          }).catch(() => {});
+        } else if (watch.roomId) {
+          await this.rooms.sendSystemNotice({
+            roomId: watch.roomId,
+            content: `[Watch · ${watch.name}] ${promptText}`,
+          }).catch(() => {});
+        }
+      },
+      onRoomNotice: ({ roomId, content }) => this.rooms.sendSystemNotice({ roomId, content }),
+    });
+
+    this.brainPlanner = new BrainPlanningService({
+      getHomeWorkspacePath: () => this.homeWorkspacePath,
+      getProjects: () => this.listProjects(),
+      getWorkspaces: () => this.listWorkspaces(),
+      getRoomWorkspaces: (roomId) => this.listRoomWorkspaces(roomId).map((b) => b.workspace),
+      taskPool: this.taskPool,
+      resolveBrainRunner: () => this.handRunnerRegistry.resolve(this.nodeSettings.brainCli),
+      getBrainModel: () => this.nodeSettings.brainModel || 'gemini-4-neon-high',
+      mintToolHandle: (toolCtx) => this.toolKernelServer.mintHandle(toolCtx),
+      executeViaRoomScheduler: async ({ artifact, mode, promptOverride }) => {
+        if (!artifact.roomId) return null;
+        const room = this.storage.getRoom(artifact.roomId);
+        if (!room) return null;
+        const targetWs = this.listWorkspaces({ includeRemoved: false }).find(
+          (w) => w.path === artifact.targetWorkDir,
+        );
+        if (!targetWs) return null;
+
+        const placement = artifact.plan.placement;
+        let targetTask: TaskRecord | undefined;
+        let placementOutcome: 'reused_task' | 'created_task' | 'fallback_new_task' = 'created_task';
+        let auditNote: string | undefined;
+
+        if (placement.action === 'reuse' && placement.taskId) {
+          if (isTaskId(placement.taskId)) {
+            const existing = this.storage.assets.getTask(placement.taskId);
+            const poolBusy = this.taskPool.taskLookup({ taskId: placement.taskId })[0]?.leaseState === 'busy';
+            const liveHead = resolveGitHeadSha(targetWs.path);
+            const headDrifted = Boolean(
+              existing?.headSha && liveHead && !liveHead.toLowerCase().startsWith(existing.headSha.toLowerCase()),
+            );
+            if (!existing || existing.status === 'cancelled' || existing.status === 'merged') {
+              placementOutcome = 'fallback_new_task';
+              auditNote = `Pre-resolved task ${placement.taskId} unavailable; created fresh room task.`;
+            } else if (existing.writeLockHeld || this.brainScheduler.isTaskRunning(existing.taskId) || poolBusy) {
+              placementOutcome = 'fallback_new_task';
+              auditNote = `Pre-resolved task ${placement.taskId} is currently busy; created fresh room task without contention.`;
+            } else if (headDrifted) {
+              placementOutcome = 'fallback_new_task';
+              auditNote = `Pre-resolved task ${placement.taskId} experienced git HEAD drift; created fresh room task on current HEAD.`;
+            } else {
+              targetTask = existing;
+              placementOutcome = 'reused_task';
+            }
+          } else {
+            // Legacy/pool lt_* placement reference falls back to local task pool executor.
+            return null;
+          }
+        }
+
+        const specMd = [
+          `# ${artifact.spec.title}`,
+          '',
+          artifact.spec.summary,
+          '',
+          ...(artifact.spec.acceptance.length > 0 ? ['## Acceptance', ...artifact.spec.acceptance.map((a) => `- ${a}`)] : []),
+        ].join('\n');
+
+        let taskId: TaskId;
+        if (targetTask) {
+          const revised = this.workspaceManager.reviseTask({
+            taskId: targetTask.taskId,
+            expectedRev: targetTask.currentRev,
+            specMarkdown: specMd,
+            changeNote: promptOverride?.slice(0, 200) ?? `Execute confirmed plan ${artifact.planId} rev ${artifact.revision}`,
+            authorKind: 'brain',
+          });
+          this.workspaceManager.confirmTask({ taskId: targetTask.taskId, expectedRev: revised.revision.rev });
+          taskId = targetTask.taskId;
+        } else {
+          const created = this.workspaceManager.createTaskDraft({
+            roomId: room.roomId,
+            workspaceId: targetWs.workspaceId,
+            title: artifact.spec.title,
+            playbookName: mode === 'read' ? 'investigation' : mode === 'blind-review' ? 'verify' : 'feature',
+            mode: mode === 'read' ? 'read_only' : mode === 'blind-review' ? 'verify_only' : 'write',
+            specMarkdown: specMd,
+            changeNote: `Confirmed plan ${artifact.planId} rev ${artifact.revision}`,
+            authorKind: 'brain',
+          });
+          this.workspaceManager.confirmTask({ taskId: created.task.taskId, expectedRev: created.task.currentRev });
+          taskId = created.task.taskId;
+        }
+
+        const verifiedPlan = {
+          workspaceDecision: targetWs.kind === 'worktree' ? 'reuse-worktree' as const : (mode === 'read' ? 'reuse-main' as const : 'create-worktree' as const),
+          sessionDecision: placementOutcome === 'reused_task' && targetTask?.activeHandSessionId ? 'reuse-session' as const : 'new-session' as const,
+          targetHandSessionId: placementOutcome === 'reused_task' ? (targetTask?.activeHandSessionId ?? null) : null,
+          branchSlug: placement.branchHint ?? null,
+          executionBrief: promptOverride || [
+            `# Plan ${artifact.planId} rev ${artifact.revision}: ${artifact.spec.title}`,
+            artifact.plan.targetFiles.length > 0 ? `Files: ${artifact.plan.targetFiles.join(', ')}` : '',
+            ...artifact.plan.steps.map((s, idx) => `${idx + 1}. ${s}`),
+            ...artifact.plan.invariants.map((inv) => `- Invariant: ${inv}`),
+          ].filter(Boolean).join('\n'),
+          reasoning: placement.reason,
+          planSteps: artifact.plan.steps.map((s, idx) => ({ id: `step_${idx + 1}`, title: s, status: 'pending' })),
+        };
+
+        const finalTask = await this.brainScheduler.runTask(taskId, {
+          verifiedPlan,
+          skipPreflight: true,
+        });
+
+        return {
+          planId: artifact.planId,
+          planHash: artifact.planHash,
+          revision: artifact.revision,
+          taskId: finalTask.taskId,
+          placementOutcome,
+          reusedSession: placementOutcome === 'reused_task',
+          reuseDecision: placementOutcome === 'reused_task' ? 'reused_warm' : 'fresh',
+          ...(auditNote ? { auditNote } : {}),
+          summary: finalTask.summary ?? finalTask.statusSummary ?? `Task ${finalTask.status}`,
+          markdownPath: join(this.homeWorkspacePath, 'plans', `${artifact.planId}.md`),
+        };
+      },
+      now: this.now,
+    });
+
+    this.taskPool.setDefaultExecutor(async (req) => {
+      const requestedKind = req.runner === 'agy-dir' ? this.nodeSettings.handCli : req.runner;
+      const runner = this.handRunnerRegistry.resolve(requestedKind);
+      const toolHandle = this.toolKernelServer.mintHandle({
+        role: req.mode === 'read' || req.mode === 'blind-review' ? 'hand-ro' : 'hand-rw',
+      });
+      const isReadOnly = req.mode === 'read' || req.mode === 'blind-review';
+      const perm = this.nodeSettings.permissionPreset;
+      const mode = isReadOnly || perm === 'read-only' ? 'plan' : 'auto';
+      const sandbox = isReadOnly || perm !== 'danger-full-access';
+      const dangerouslySkipPermissions = !isReadOnly && perm === 'danger-full-access';
+      try {
+        const res = await runner.runTurn(
+          {
+            handSessionId: `hs_lt_${randomBytes(6).toString('hex')}` as HandSessionRecord['handSessionId'],
+            taskId: req.taskId as TaskId,
+            workspacePath: req.workDir,
+            ...(req.reusedSession && req.externalSessionId ? { externalConvId: req.externalSessionId } : {}),
+            model: this.nodeSettings.handModel || 'gemini-4-neon-high',
+            mode,
+            sandbox,
+            dangerouslySkipPermissions,
+            addDirs: [this.homeWorkspacePath],
+            ...(toolHandle ? { env: toolHandle.env } : {}),
+            prompt: req.prompt,
+            signal: new AbortController().signal,
+          },
+          () => {},
+        );
+        if (res.status !== 'completed') {
+          throw new TailAgentError(
+            'TASK_EXECUTION_FAILED',
+            res.errorMessage ?? `Hand runner exited with status ${res.status}`,
+            500,
+          );
+        }
+        return {
+          summary: res.replyText.trim() || `Completed turn ${req.turnNumber}`,
+          ...(res.externalConvId ? { externalSessionId: res.externalConvId } : {}),
+        };
+      } finally {
+        toolHandle?.revoke();
+      }
+    });
+
+    this.toolKernel = buildTailAgentToolKernel(this, { now: this.now });
+    this.toolKernelServer = new ToolKernelServer({
+      kernel: this.toolKernel,
+      dataDir: config.dataDir,
     });
 
     this.swarmBoards = new SwarmBoardController({
@@ -1259,6 +1596,12 @@ export class TailAgentNode {
     const hosts: string[] = [];
     if (this.config.advertisedHosts && this.config.advertisedHosts.length > 0) {
       hosts.push(...this.config.advertisedHosts);
+    } else if (
+      this.config.peerHost &&
+      this.config.peerHost !== '0.0.0.0' &&
+      this.config.peerHost !== '::'
+    ) {
+      hosts.push(this.config.peerHost);
     } else {
       const tsSelf = this.tailnetDiscovery?.getStatus().self;
       if (tsSelf) {
@@ -1266,7 +1609,7 @@ export class TailAgentNode {
       }
       hosts.push(...listLocalLanIpv4s());
       if (hosts.length === 0) {
-        hosts.push(this.config.peerHost && this.config.peerHost !== '0.0.0.0' ? this.config.peerHost : '127.0.0.1');
+        hosts.push('127.0.0.1');
       }
     }
     return [...new Set(hosts.map((host) => formatEndpoint(host, port)))];
@@ -1453,8 +1796,16 @@ export class TailAgentNode {
     this.syncMdnsInviteAdvertising();
     this.transport.connectAllMatchedPeers();
     this.transport.connectAllRoomHostGrants();
+    await this.toolKernelServer.start();
     this.brainScheduler.start();
+    const recoveredPool = this.taskPool.reconcileStaleLeases();
+    if (recoveredPool.length > 0) {
+      this.logger.info('TailAgent recovered stale local_task_pool leases on startup', {
+        count: recoveredPool.length,
+      });
+    }
     this.gcAuditor.start();
+    this.studioWatches.start();
     this.boardTtlSweepTimer = setInterval(() => {
       void this.sweepExpiredEphemeralBoards().catch(() => {});
     }, 5 * 60_000);
@@ -1489,9 +1840,11 @@ export class TailAgentNode {
     this.knockWaiters.clear();
     this.router.stop();
     this.gcAuditor.stop();
+    this.studioWatches.dispose();
     this.fleetTelemetry.stop();
     this.crossNodeDispatcher.stop();
     await this.brainScheduler.stop();
+    await this.toolKernelServer.stop();
     this.rooms.stop();
     await Promise.all([
       this.tailnetDiscovery?.stop(),
@@ -1534,6 +1887,12 @@ export class TailAgentNode {
       ephemeralBoards: this.listEphemeralBoards(),
       localTaskPool: this.listLocalTaskPool({ includeClosed: true }),
       remoteTaskProjections: this.listRemoteTaskProjections(),
+      taskTelemetryById: this.taskTelemetry.listTelemetryMap(),
+      uiCardSubmissionsByRoom: this.rooms.listAllUiCardSubmissionsByRoom(),
+      assetSync: this.getAssetSyncStatus(),
+      studioWatches: this.listStudioWatches(),
+      watchAlerts: this.listStudioWatchAlerts(),
+      brainPlans: this.listBrainPlanSummaries(),
       roomWakeEpochs: this.storage.listRoomWakeEpochs(),
       homeWorkspace: this.getHomeWorkspaceStatus(),
       nodeSettings: this.getNodeSettings(),
@@ -1721,8 +2080,9 @@ export class TailAgentNode {
     if (typeof current.frozenMemoryMd === 'string' && current.frozenMemoryMd.length > 0) {
       return current;
     }
-    const snapshot = this.readHomeWorkspaceMemorySnapshot(roomId);
-    const updated = this.storage.setRoomWakeEpochFrozenMemory(roomId, snapshot.renderedMarkdown, this.now());
+    const room = this.storage.getRoom(roomId);
+    const pointers = buildMouthEpochPointers(this.homeWorkspacePath, roomId, room?.name);
+    const updated = this.storage.setRoomWakeEpochFrozenMemory(roomId, pointers, this.now());
     this.emit({ type: 'room.context_updated', roomId, context: updated });
     return updated;
   }
@@ -1801,6 +2161,1124 @@ export class TailAgentNode {
 
   taskInspect(input: { readonly taskId: string }): TaskInspectResult {
     return this.taskPool.taskInspect(input);
+  }
+
+  private assertStudioOwnerAllowed(actorPeerId?: PeerId, roomId?: RoomId): void {
+    if (actorPeerId && actorPeerId !== this.identity.peerId) {
+      const peer = this.storage.getPeer(actorPeerId);
+      const tombstoned = peer
+        ? Boolean(this.storage.findTombstone(peer.peerId, peer.tailscaleNodeId))
+        : Boolean(this.storage.findTombstone(actorPeerId));
+      if (!peer || tombstoned || !this.rooms.isSameAccountPeer(actorPeerId)) {
+        throw new TailAgentError(
+          'GUEST_FORBIDDEN',
+          'Task Studio RPCs are strictly restricted to verified same-account owner peers',
+          403,
+        );
+      }
+    }
+    if (roomId) {
+      const room = this.storage.getRoom(roomId);
+      if (room) {
+        const selfMember = room.members.find((m) => m.peerId === this.identity.peerId);
+        if (selfMember?.isGuest) {
+          throw new TailAgentError(
+            'GUEST_FORBIDDEN',
+            'Guest peers cannot invoke Task Studio delivery or control RPCs',
+            403,
+          );
+        }
+      }
+    }
+  }
+
+  private resolveLocalTaskTarget(taskId: string): {
+    readonly kind: 'local_pool' | 'room_task';
+    readonly workDir: string;
+    readonly baseBranch: string | null;
+    readonly roomId?: RoomId;
+    readonly title: string;
+    readonly poolEntry?: LocalTaskPoolEntry;
+    readonly roomTask?: TaskRecord;
+    readonly workspace?: WorkspaceRecord;
+  } {
+    const cleanId = taskId.trim();
+    const poolEntry = this.storage.getLocalTaskPoolEntry(cleanId);
+    if (poolEntry) {
+      return {
+        kind: 'local_pool',
+        workDir: poolEntry.workDir,
+        baseBranch: null,
+        ...(poolEntry.boardRoomIds[0] ? { roomId: poolEntry.boardRoomIds[0] } : {}),
+        title: poolEntry.title,
+        poolEntry,
+      };
+    }
+    if (isTaskId(cleanId)) {
+      const roomTask = this.storage.assets.getTask(cleanId);
+      if (roomTask) {
+        const ws = roomTask.workspaceId ? this.storage.assets.getWorkspace(roomTask.workspaceId) : undefined;
+        if (!ws) {
+          throw new TailAgentError('WORKSPACE_REQUIRED', `Task ${cleanId} has no bound workspace`, 400);
+        }
+        const project = this.storage.assets.getProject(ws.projectId);
+        return {
+          kind: 'room_task',
+          workDir: ws.path,
+          baseBranch: roomTask.baseBranch ?? project?.defaultBranch ?? null,
+          roomId: roomTask.roomId,
+          title: roomTask.title,
+          roomTask,
+          workspace: ws,
+        };
+      }
+    }
+    throw new TailAgentError('TASK_NOT_FOUND', `Task not found: ${cleanId}`, 404);
+  }
+
+  private async invokeRemoteStudioRpc<T>(
+    targetPeerId: PeerId,
+    action: string,
+    payload: Record<string, unknown>,
+  ): Promise<T> {
+    if (!this.rooms.isSameAccountPeer(targetPeerId)) {
+      throw new TailAgentError(
+        'GUEST_FORBIDDEN',
+        'Cross-machine Task Studio RPCs are strictly limited to same-account peers',
+        403,
+      );
+    }
+    const peer = this.storage.getPeer(targetPeerId);
+    if (!peer || this.storage.findTombstone(peer.peerId, peer.tailscaleNodeId)) {
+      throw new TailAgentError('PEER_UNAVAILABLE', `Target peer ${targetPeerId} is not a trusted peer`, 404);
+    }
+    if (peer.endpoints.length === 0) {
+      throw new TailAgentError('PEER_UNAVAILABLE', `No reachable endpoints for peer ${targetPeerId}`, 503);
+    }
+
+    const bodyText = JSON.stringify({ action, payload });
+    const bodySha256 = createHash('sha256').update(bodyText, 'utf8').digest('hex');
+    const timestampMs = String(this.now());
+    const nonce = randomBytes(16).toString('base64url');
+    const sigPayload = canonicalJson({
+      v: 1,
+      purpose: 'tailagent-studio-rpc',
+      bodySha256,
+      timestampMs,
+      nonce,
+    });
+    const signature = this.identity.sign(sigPayload);
+
+    let lastErr: unknown;
+    for (const endpoint of peer.endpoints) {
+      const url = `http://${endpoint}/tailagent-peer/studio/rpc`;
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'x-tailagent-peer': this.identity.peerId,
+            'x-tailagent-ts': timestampMs,
+            'x-tailagent-nonce': nonce,
+            'x-tailagent-sig': signature,
+          },
+          body: bodyText,
+          signal: AbortSignal.timeout(30_000),
+        });
+        const json = (await res.json().catch(() => null)) as
+          | { readonly ok?: boolean; readonly data?: T; readonly error?: string; readonly code?: string; readonly message?: string; readonly details?: Record<string, unknown> }
+          | null;
+        if (!res.ok || !json || json.ok !== true) {
+          const code = json?.code || json?.error || (res.status === 403 ? 'GUEST_FORBIDDEN' : 'REMOTE_STUDIO_RPC_FAILED');
+          const msg = json?.message || `Remote studio RPC failed (${res.status})`;
+          const err = new TailAgentError(code, msg, res.status, ...(json?.details ? [{ details: json.details }] : []));
+          if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404 || res.status === 409) {
+            throw err;
+          }
+          lastErr = err;
+          continue;
+        }
+        return json.data as T;
+      } catch (err) {
+        if (err instanceof TailAgentError && [400, 401, 403, 404, 409].includes(err.statusCode)) {
+          throw err;
+        }
+        lastErr = err;
+      }
+    }
+    if (lastErr instanceof TailAgentError) throw lastErr;
+    throw new TailAgentError(
+      'REMOTE_STUDIO_RPC_FAILED',
+      lastErr instanceof Error ? lastErr.message : String(lastErr ?? 'Failed to reach remote peer'),
+      502,
+    );
+  }
+
+  private async handlePeerStudioRpc(
+    req: IncomingMessage,
+    res: ServerResponse,
+    rawBody: string,
+  ): Promise<void> {
+    const headerStr = (name: string): string => {
+      const val = req.headers[name];
+      if (typeof val === 'string') return val.trim();
+      if (Array.isArray(val) && typeof val[0] === 'string') return val[0].trim();
+      return '';
+    };
+    const callerPeerId = headerStr('x-tailagent-peer');
+    const tsStr = headerStr('x-tailagent-ts');
+    const nonce = headerStr('x-tailagent-nonce');
+    const signature = headerStr('x-tailagent-sig');
+
+    if (!callerPeerId || !tsStr || !nonce || !signature || nonce.length < 16 || !/^\d+$/.test(tsStr)) {
+      throw new TailAgentError('UNAUTHORIZED', 'Missing or malformed Ed25519 studio RPC headers', 401);
+    }
+    if (!isPeerId(callerPeerId)) {
+      throw new TailAgentError('UNAUTHORIZED', 'Invalid caller peer ID', 401);
+    }
+    const tsNum = Number(tsStr);
+    if (!Number.isFinite(tsNum) || Math.abs(this.now() - tsNum) > KNOCK_TIMESTAMP_WINDOW_MS) {
+      throw new TailAgentError('TIMESTAMP_OUT_OF_WINDOW', 'Studio RPC timestamp outside ±60s window', 401);
+    }
+
+    // Strict guest / non-same-account 403 rejection BEFORE any execution
+    const trustedPeer = this.storage.getPeer(callerPeerId);
+    const isTombstoned = trustedPeer
+      ? Boolean(this.storage.findTombstone(trustedPeer.peerId, trustedPeer.tailscaleNodeId))
+      : Boolean(this.storage.findTombstone(callerPeerId));
+    if (!trustedPeer || isTombstoned || !this.rooms.isSameAccountPeer(callerPeerId)) {
+      throw new TailAgentError(
+        'GUEST_FORBIDDEN',
+        'Task Studio RPCs are strictly restricted to verified same-account owner peers',
+        403,
+      );
+    }
+
+    const bodySha256 = createHash('sha256').update(rawBody, 'utf8').digest('hex');
+    const sigPayload = canonicalJson({
+      v: 1,
+      purpose: 'tailagent-studio-rpc',
+      bodySha256,
+      timestampMs: tsStr,
+      nonce,
+    });
+    if (!verifyEd25519Signature(trustedPeer.publicKey, sigPayload, signature)) {
+      throw new TailAgentError('INVALID_SIGNATURE', 'Invalid Ed25519 signature for studio RPC', 401);
+    }
+
+    const nowMs = this.now();
+    for (const [k, exp] of this.usedStudioNonces) {
+      if (exp <= nowMs) this.usedStudioNonces.delete(k);
+    }
+    const nonceKey = `${callerPeerId}:${nonce}`;
+    if (this.usedStudioNonces.has(nonceKey)) {
+      throw new TailAgentError('REPLAY_DETECTED', 'Duplicate studio RPC nonce', 401);
+    }
+    this.usedStudioNonces.set(nonceKey, nowMs + KNOCK_TIMESTAMP_WINDOW_MS * 2);
+
+    let parsed: unknown;
+    try {
+      parsed = rawBody.trim() ? JSON.parse(rawBody) : {};
+    } catch {
+      throw new TailAgentError('INVALID_JSON', 'Malformed studio RPC JSON', 400);
+    }
+    if (!isRecord(parsed) || typeof parsed.action !== 'string') {
+      throw new TailAgentError('INVALID_REQUEST', 'Studio RPC action is required', 400);
+    }
+    const payload = isRecord(parsed.payload) ? parsed.payload : {};
+    let data: unknown;
+
+    switch (parsed.action) {
+      case 'task.changes': {
+        if (typeof payload.taskId !== 'string' || !payload.taskId.trim()) {
+          throw new TailAgentError('INVALID_TASK_ID', 'taskId is required', 400);
+        }
+        data = await this.getTaskChanges({
+          taskId: payload.taskId.trim(),
+          ...(typeof payload.maxFileDiffBytes === 'number' ? { maxFileDiffBytes: payload.maxFileDiffBytes } : {}),
+          ...(typeof payload.maxTotalDiffBytes === 'number' ? { maxTotalDiffBytes: payload.maxTotalDiffBytes } : {}),
+          actorPeerId: callerPeerId,
+        });
+        break;
+      }
+      case 'task.continueWithFeedback': {
+        if (typeof payload.taskId !== 'string' || typeof payload.message !== 'string') {
+          throw new TailAgentError('INVALID_REQUEST', 'taskId and message are required', 400);
+        }
+        data = await this.continueTaskWithFeedback({
+          taskId: payload.taskId.trim(),
+          message: payload.message,
+          ...(typeof payload.filePath === 'string' ? { filePath: payload.filePath } : {}),
+          ...(typeof payload.lineRef === 'string' ? { lineRef: payload.lineRef } : {}),
+          actorPeerId: callerPeerId,
+        });
+        break;
+      }
+      case 'task.land': {
+        if (typeof payload.taskId !== 'string' || (payload.mode !== 'merge' && payload.mode !== 'pr')) {
+          throw new TailAgentError('INVALID_REQUEST', 'taskId and mode ("merge" | "pr") are required', 400);
+        }
+        data = await this.landTask({
+          taskId: payload.taskId.trim(),
+          mode: payload.mode,
+          confirmed: payload.confirmed === true,
+          ...(isMergeStrategy(payload.strategy) ? { strategy: payload.strategy } : {}),
+          ...(typeof payload.baseBranch === 'string' || payload.baseBranch === null ? { baseBranch: payload.baseBranch } : {}),
+          ...(typeof payload.prTitle === 'string' ? { prTitle: payload.prTitle } : {}),
+          ...(typeof payload.prBody === 'string' ? { prBody: payload.prBody } : {}),
+          actorPeerId: callerPeerId,
+        });
+        break;
+      }
+      case 'task.cleanupWorktree': {
+        if (typeof payload.taskId !== 'string' || !payload.taskId.trim()) {
+          throw new TailAgentError('INVALID_TASK_ID', 'taskId is required', 400);
+        }
+        data = await this.cleanupTaskWorktree({
+          taskId: payload.taskId.trim(),
+          force: payload.force === true,
+          actorPeerId: callerPeerId,
+        });
+        break;
+      }
+      case 'task.liveTail': {
+        if (typeof payload.taskId !== 'string' || !payload.taskId.trim()) {
+          throw new TailAgentError('INVALID_TASK_ID', 'taskId is required', 400);
+        }
+        data = await this.getTaskLiveTail({
+          taskId: payload.taskId.trim(),
+          ...(typeof payload.sinceSeq === 'number' ? { sinceSeq: payload.sinceSeq } : {}),
+          ...(typeof payload.limit === 'number' ? { limit: payload.limit } : {}),
+          actorPeerId: callerPeerId,
+        });
+        break;
+      }
+      case 'task.steer': {
+        if (typeof payload.taskId !== 'string' || typeof payload.message !== 'string') {
+          throw new TailAgentError('INVALID_REQUEST', 'taskId and message are required', 400);
+        }
+        data = await this.steerTask({
+          taskId: payload.taskId.trim(),
+          message: payload.message,
+          actorPeerId: callerPeerId,
+        });
+        break;
+      }
+      case 'assets.manifest': {
+        data = this.getWorkspaceAssetManifest(callerPeerId);
+        break;
+      }
+      case 'assets.pull': {
+        const paths = Array.isArray(payload.paths)
+          ? payload.paths.filter((p): p is string => typeof p === 'string')
+          : [];
+        data = this.pullWorkspaceAssets({ paths, actorPeerId: callerPeerId });
+        break;
+      }
+      case 'assets.push': {
+        const files = Array.isArray(payload.files)
+          ? (payload.files as readonly WorkspaceAssetFilePayload[])
+          : [];
+        data = this.acceptPushedWorkspaceAssets({ files, actorPeerId: callerPeerId });
+        break;
+      }
+      case 'watch.list': {
+        data = {
+          watches: this.listStudioWatches(callerPeerId),
+          alerts: this.listStudioWatchAlerts(callerPeerId),
+        };
+        break;
+      }
+      case 'watch.create': {
+        if (!isStudioWatchKind(payload.kind) || typeof payload.name !== 'string') {
+          throw new TailAgentError('INVALID_REQUEST', 'kind and name are required', 400);
+        }
+        data = this.createStudioWatch({
+          kind: payload.kind,
+          name: payload.name,
+          ...(isRoomId(payload.roomId) ? { roomId: payload.roomId } : {}),
+          ...(typeof payload.taskId === 'string' ? { taskId: payload.taskId } : {}),
+          ...(typeof payload.workDir === 'string' ? { workDir: payload.workDir } : {}),
+          ...(typeof payload.prRef === 'string' ? { prRef: payload.prRef } : {}),
+          ...(typeof payload.intervalMs === 'number' ? { intervalMs: payload.intervalMs } : {}),
+          ...(payload.preset === 'workspace_hygiene' ? { preset: 'workspace_hygiene' } : {}),
+          ...(typeof payload.autoFixPrompt === 'string' ? { autoFixPrompt: payload.autoFixPrompt } : {}),
+          ...(typeof payload.maxAttempts === 'number' ? { maxAttempts: payload.maxAttempts } : {}),
+        }, callerPeerId);
+        break;
+      }
+      case 'watch.toggle': {
+        if (typeof payload.watchId !== 'string' || !payload.watchId.trim()) {
+          throw new TailAgentError('INVALID_WATCH_ID', 'watchId is required', 400);
+        }
+        data = this.toggleStudioWatch(
+          payload.watchId,
+          typeof payload.paused === 'boolean' ? payload.paused : undefined,
+          callerPeerId,
+        );
+        break;
+      }
+      case 'watch.delete': {
+        if (typeof payload.watchId !== 'string' || !payload.watchId.trim()) {
+          throw new TailAgentError('INVALID_WATCH_ID', 'watchId is required', 400);
+        }
+        data = this.deleteStudioWatch(payload.watchId, callerPeerId);
+        break;
+      }
+      case 'watch.runNow': {
+        if (typeof payload.watchId !== 'string' || !payload.watchId.trim()) {
+          throw new TailAgentError('INVALID_WATCH_ID', 'watchId is required', 400);
+        }
+        data = await this.runStudioWatchNow(payload.watchId, callerPeerId);
+        break;
+      }
+      default:
+        throw new TailAgentError('UNKNOWN_ACTION', `Unknown studio RPC action: ${parsed.action}`, 404);
+    }
+
+    const body = Buffer.from(JSON.stringify({ ok: true, data }), 'utf8');
+    res.writeHead(200, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': String(body.length),
+      'cache-control': 'no-store',
+    });
+    res.end(body);
+  }
+
+  async getTaskChanges(input: {
+    readonly taskId: string;
+    readonly peerId?: PeerId;
+    readonly maxFileDiffBytes?: number;
+    readonly maxTotalDiffBytes?: number;
+    readonly actorPeerId?: PeerId;
+  }): Promise<TaskChangesResult> {
+    this.assertStudioOwnerAllowed(input.actorPeerId);
+    if (input.peerId && input.peerId !== this.identity.peerId) {
+      return this.invokeRemoteStudioRpc<TaskChangesResult>(input.peerId, 'task.changes', {
+        taskId: input.taskId,
+        ...(input.maxFileDiffBytes !== undefined ? { maxFileDiffBytes: input.maxFileDiffBytes } : {}),
+        ...(input.maxTotalDiffBytes !== undefined ? { maxTotalDiffBytes: input.maxTotalDiffBytes } : {}),
+      });
+    }
+    const target = this.resolveLocalTaskTarget(input.taskId);
+    this.assertStudioOwnerAllowed(input.actorPeerId, target.roomId);
+
+    const telemetry = this.taskTelemetry.getTelemetry(input.taskId);
+    const extraArtifactDirs: string[] = [];
+    const extraArtifacts: TaskDeliveryArtifact[] = [];
+
+    if (target.roomId) {
+      extraArtifactDirs.push(join(this.homeWorkspacePath, 'memory', 'rooms', target.roomId, 'artifacts'));
+      const msgs = this.storage.getRoomMessages(target.roomId, { limit: 60 });
+      for (const msg of msgs) {
+        for (const att of msg.attachments ?? []) {
+          if (att.kind === 'image' || att.mimeType === 'text/html' || /\.html?$/i.test(att.name)) {
+            extraArtifacts.push({
+              id: `cas:${att.attachmentId}`,
+              name: att.name,
+              kind: att.kind === 'image' ? 'image' : 'html',
+              mimeType: att.mimeType,
+              sizeBytes: att.sizeBytes,
+              blobUrl: `api/tailagent.blob?sha256=${encodeURIComponent(att.sha256)}&roomId=${encodeURIComponent(target.roomId)}`,
+            });
+          }
+        }
+      }
+    }
+
+    return executeInspectTaskChanges({
+      taskId: input.taskId,
+      peerId: this.identity.peerId,
+      workDir: target.workDir,
+      baseBranch: target.baseBranch,
+      ...(input.maxFileDiffBytes !== undefined ? { maxFileDiffBytes: input.maxFileDiffBytes } : {}),
+      ...(input.maxTotalDiffBytes !== undefined ? { maxTotalDiffBytes: input.maxTotalDiffBytes } : {}),
+      verification: telemetry?.latestVerification ?? null,
+      extraArtifactDirs,
+      extraArtifacts,
+    });
+  }
+
+  async continueTaskWithFeedback(input: {
+    readonly taskId: string;
+    readonly message: string;
+    readonly filePath?: string;
+    readonly lineRef?: string;
+    readonly peerId?: PeerId;
+    readonly actorPeerId?: PeerId;
+  }): Promise<{
+    readonly ok: true;
+    readonly taskId: string;
+    readonly mode: 'local_pool' | 'room_task' | 'steered';
+    readonly summary: string;
+  }> {
+    this.assertStudioOwnerAllowed(input.actorPeerId);
+    const cleanMsg = input.message.trim();
+    if (!cleanMsg) {
+      throw new TailAgentError('INVALID_REQUEST', 'Feedback message cannot be empty', 400);
+    }
+    if (input.peerId && input.peerId !== this.identity.peerId) {
+      return this.invokeRemoteStudioRpc(input.peerId, 'task.continueWithFeedback', {
+        taskId: input.taskId,
+        message: cleanMsg,
+        ...(input.filePath ? { filePath: input.filePath } : {}),
+        ...(input.lineRef ? { lineRef: input.lineRef } : {}),
+      });
+    }
+
+    const target = this.resolveLocalTaskTarget(input.taskId);
+    this.assertStudioOwnerAllowed(input.actorPeerId, target.roomId);
+
+    const refPart = input.filePath?.trim()
+      ? ` (${input.filePath.trim()}${input.lineRef?.trim() ? `:${input.lineRef.trim()}` : ''})`
+      : '';
+    const formattedFeedback = `User review feedback${refPart}:\n${cleanMsg}`;
+
+    if (target.kind === 'local_pool' && target.poolEntry) {
+      if (target.poolEntry.workSession.leaseState === 'busy') {
+        await this.steerTask({
+          taskId: target.poolEntry.taskId,
+          message: formattedFeedback,
+          ...(input.actorPeerId ? { actorPeerId: input.actorPeerId } : {}),
+        });
+        return {
+          ok: true,
+          taskId: target.poolEntry.taskId,
+          mode: 'steered',
+          summary: 'Task is currently busy; queued review feedback as soft steer.',
+        };
+      }
+      const res = await this.taskPool.taskRun({
+        taskId: target.poolEntry.taskId,
+        title: target.poolEntry.title,
+        workDir: target.poolEntry.workDir,
+        ...(target.poolEntry.branch ? { branch: target.poolEntry.branch } : {}),
+        mode: target.poolEntry.mode,
+        prompt: formattedFeedback,
+      });
+      if (!res.ok) {
+        throw new TailAgentError(res.code, res.message, 409);
+      }
+      return {
+        ok: true,
+        taskId: res.taskId,
+        mode: 'local_pool',
+        summary: res.summary,
+      };
+    }
+
+    if (target.kind === 'room_task' && target.roomTask) {
+      const task = target.roomTask;
+      if (this.brainScheduler.isTaskRunning(task.taskId)) {
+        await this.steerTask({
+          taskId: task.taskId,
+          message: formattedFeedback,
+          ...(input.actorPeerId ? { actorPeerId: input.actorPeerId } : {}),
+        });
+        return {
+          ok: true,
+          taskId: task.taskId,
+          mode: 'steered',
+          summary: 'Task is running; queued review feedback as soft steer.',
+        };
+      }
+      const detail = this.workspaceManager.getTaskDetail(task.taskId);
+      const latestRev = detail.revisions[detail.revisions.length - 1];
+      const nextSpec = `${latestRev?.specMarkdown ?? task.title}\n\n## Review Follow-up\n${formattedFeedback}`;
+      const revised = this.reviseTask({
+        taskId: task.taskId,
+        expectedRev: task.currentRev,
+        specMarkdown: nextSpec,
+        changeNote: `Review feedback${refPart}: ${cleanMsg.slice(0, 140)}`,
+        authorKind: 'human',
+        ...(input.actorPeerId ? { actorPeerId: input.actorPeerId } : {}),
+      });
+      this.confirmTask({
+        taskId: revised.task.taskId,
+        expectedRev: revised.task.currentRev,
+        ...(input.actorPeerId ? { actorPeerId: input.actorPeerId } : {}),
+      });
+      return {
+        ok: true,
+        taskId: revised.task.taskId,
+        mode: 'room_task',
+        summary: `Queued follow-up revision rev ${revised.task.currentRev} with review feedback.`,
+      };
+    }
+
+    throw new TailAgentError('TASK_NOT_FOUND', `Task not found: ${input.taskId}`, 404);
+  }
+
+  async landTask(input: {
+    readonly taskId: string;
+    readonly mode: TaskLandMode;
+    readonly confirmed: boolean;
+    readonly strategy?: MergeStrategy;
+    readonly baseBranch?: string | null;
+    readonly prTitle?: string;
+    readonly prBody?: string;
+    readonly ghBin?: string;
+    readonly peerId?: PeerId;
+    readonly actorPeerId?: PeerId;
+  }): Promise<TaskLandResult> {
+    this.assertStudioOwnerAllowed(input.actorPeerId);
+    if (input.confirmed !== true) {
+      throw new TailAgentError(
+        'CONFIRMATION_REQUIRED',
+        `Landing task via "${input.mode}" requires explicit confirmed: true`,
+        400,
+      );
+    }
+    if (input.peerId && input.peerId !== this.identity.peerId) {
+      return this.invokeRemoteStudioRpc<TaskLandResult>(input.peerId, 'task.land', {
+        taskId: input.taskId,
+        mode: input.mode,
+        confirmed: true,
+        ...(input.strategy ? { strategy: input.strategy } : {}),
+        ...(input.baseBranch !== undefined ? { baseBranch: input.baseBranch } : {}),
+        ...(input.prTitle ? { prTitle: input.prTitle } : {}),
+        ...(input.prBody ? { prBody: input.prBody } : {}),
+      });
+    }
+
+    const target = this.resolveLocalTaskTarget(input.taskId);
+    this.assertStudioOwnerAllowed(input.actorPeerId, target.roomId);
+
+    // If this is a merge-stack eligible verified room task, delegate to StackedMergeCoordinator.
+    if (
+      input.mode === 'merge' &&
+      target.kind === 'room_task' &&
+      target.roomTask &&
+      target.roomTask.blindReviewVerified &&
+      target.roomTask.reviewVerdict === 'approved' &&
+      !target.roomTask.needsReverify
+    ) {
+      const merged = await this.mergeCoordinator.executeTaskMerge({
+        taskId: target.roomTask.taskId,
+        ...(input.strategy ? { strategy: input.strategy } : {}),
+        ...(input.actorPeerId ? { actorPeerId: input.actorPeerId } : {}),
+      });
+      return {
+        ok: true,
+        mode: 'merge',
+        sourceBranch: merged.sourceBranch,
+        targetBranch: merged.targetBranch,
+        mergeCommitSha: merged.mergeCommitSha,
+        message: `Merged ${merged.sourceBranch} into ${merged.targetBranch} (${merged.mergeCommitSha})`,
+      };
+    }
+
+    const result = await executeLandTaskBranch({
+      workDir: target.workDir,
+      mode: input.mode,
+      confirmed: true,
+      ...(input.strategy ? { strategy: input.strategy } : {}),
+      baseBranch: input.baseBranch ?? target.baseBranch,
+      prTitle: input.prTitle ?? target.title,
+      ...(input.prBody ? { prBody: input.prBody } : {}),
+      ...(input.ghBin ? { ghBin: input.ghBin } : {}),
+    });
+
+    if (target.kind === 'room_task' && target.roomTask) {
+      const updated = this.storage.assets.updateTaskExecutionState(target.roomTask.taskId, {
+        ...(input.mode === 'merge' && result.mergeCommitSha
+          ? { status: 'merged', mergeCommitSha: result.mergeCommitSha }
+          : {}),
+        ...(input.mode === 'pr' && result.prNumber ? { prNumber: result.prNumber } : {}),
+        updatedAt: this.now(),
+      });
+      this.emit({ type: 'task.updated', roomId: updated.roomId, task: updated });
+    }
+
+    return result;
+  }
+
+  async cleanupTaskWorktree(input: {
+    readonly taskId: string;
+    readonly force?: boolean;
+    readonly peerId?: PeerId;
+    readonly actorPeerId?: PeerId;
+  }): Promise<TaskCleanupWorktreeResult> {
+    this.assertStudioOwnerAllowed(input.actorPeerId);
+    if (input.peerId && input.peerId !== this.identity.peerId) {
+      return this.invokeRemoteStudioRpc<TaskCleanupWorktreeResult>(input.peerId, 'task.cleanupWorktree', {
+        taskId: input.taskId,
+        force: input.force === true,
+      });
+    }
+    const target = this.resolveLocalTaskTarget(input.taskId);
+    this.assertStudioOwnerAllowed(input.actorPeerId, target.roomId);
+
+    const res = await executeCleanupTaskWorktree({
+      workDir: target.workDir,
+      homeWorkspacePath: this.homeWorkspacePath,
+      force: input.force === true,
+    });
+
+    if (target.kind === 'local_pool' && target.poolEntry) {
+      this.taskPool.markClosed(target.poolEntry.taskId, 'Worktree removed');
+    } else if (target.kind === 'room_task' && target.workspace) {
+      this.storage.assets.upsertWorkspace({
+        ...target.workspace,
+        status: 'removed',
+        isDirty: false,
+        dirtyCount: 0,
+        nowMs: this.now(),
+      });
+      this.emit({
+        type: 'workspace.updated',
+        projects: this.listProjects(),
+        workspaces: this.listWorkspaces(),
+      });
+    }
+
+    return res;
+  }
+
+  async getTaskLiveTail(input: {
+    readonly taskId: string;
+    readonly sinceSeq?: number;
+    readonly limit?: number;
+    readonly peerId?: PeerId;
+    readonly actorPeerId?: PeerId;
+  }): Promise<TaskLiveTailResult> {
+    this.assertStudioOwnerAllowed(input.actorPeerId);
+    if (input.peerId && input.peerId !== this.identity.peerId) {
+      return this.invokeRemoteStudioRpc<TaskLiveTailResult>(input.peerId, 'task.liveTail', {
+        taskId: input.taskId,
+        ...(input.sinceSeq !== undefined ? { sinceSeq: input.sinceSeq } : {}),
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      });
+    }
+    return this.taskTelemetry.getLiveTail(input.taskId, {
+      ...(input.sinceSeq !== undefined ? { sinceSeq: input.sinceSeq } : {}),
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+    });
+  }
+
+  async steerTask(input: {
+    readonly taskId: string;
+    readonly message: string;
+    readonly peerId?: PeerId;
+    readonly actorPeerId?: PeerId;
+  }): Promise<{
+    readonly ok: true;
+    readonly steer: TaskSteerEntry;
+    readonly telemetry: TaskRuntimeTelemetry;
+  }> {
+    this.assertStudioOwnerAllowed(input.actorPeerId);
+    const cleanMsg = input.message.trim();
+    if (!cleanMsg) {
+      throw new TailAgentError('INVALID_REQUEST', 'Steer guidance message cannot be empty', 400);
+    }
+    if (input.peerId && input.peerId !== this.identity.peerId) {
+      return this.invokeRemoteStudioRpc(input.peerId, 'task.steer', {
+        taskId: input.taskId,
+        message: cleanMsg,
+      });
+    }
+
+    const authorHandle = input.actorPeerId && input.actorPeerId !== this.identity.peerId
+      ? (this.storage.getPeer(input.actorPeerId)?.agentHandle ?? this.identity.agentHandle)
+      : this.identity.agentHandle;
+
+    const steer = this.taskTelemetry.enqueueSteer({
+      taskId: input.taskId,
+      message: cleanMsg,
+      authorHandle,
+      ts: this.now(),
+    });
+    this.taskPool.recordSteerEvent(input.taskId, steer);
+    const telemetry = this.taskTelemetry.getTelemetry(input.taskId)!;
+    this.emit({ type: 'task.telemetry', telemetry });
+    return { ok: true, steer, telemetry };
+  }
+
+  scanWorkspaceSkillsIndex(): readonly WorkspaceSkillIndexEntry[] {
+    return scanHomeSkillsIndex(this.homeWorkspacePath);
+  }
+
+  loadMatchedSkills(input: {
+    readonly requestedSlugs?: readonly string[];
+    readonly query?: string;
+    readonly maxSkills?: number;
+    readonly maxBytesPerSkill?: number;
+  }): readonly LoadedWorkspaceSkill[] {
+    return loadHomeMatchedSkills({
+      homePath: this.homeWorkspacePath,
+      ...input,
+    });
+  }
+
+  listCaseLaw(input?: {
+    readonly scope?: string;
+    readonly status?: import('./types.ts').CaseLawStatus;
+  }): readonly import('./types.ts').CaseLawRecord[] {
+    return listHomeCaseLaw({
+      homePath: this.homeWorkspacePath,
+      ...(input?.scope !== undefined ? { scope: input.scope } : {}),
+      ...(input?.status !== undefined ? { status: input.status } : {}),
+    });
+  }
+
+  recordCaseLaw(input: {
+    readonly scope?: string;
+    readonly trigger: string;
+    readonly wrongMove: string;
+    readonly ruling: string;
+    readonly evidence: string;
+    readonly id?: string;
+  }): import('./types.ts').CaseLawRecord {
+    const rec = recordHomeCaseLaw({
+      homePath: this.homeWorkspacePath,
+      ...(input.scope !== undefined ? { scope: input.scope } : {}),
+      trigger: input.trigger,
+      wrongMove: input.wrongMove,
+      ruling: input.ruling,
+      evidence: input.evidence,
+      ...(input.id !== undefined ? { id: input.id } : {}),
+      now: this.now,
+    });
+    this.emit({ type: 'home_workspace.changed', homeWorkspace: this.getHomeWorkspaceStatus() });
+    void this.syncAssetsNow().catch(() => {});
+    return rec;
+  }
+
+  updateCaseLawStatus(input: {
+    readonly id: string;
+    readonly status: import('./types.ts').CaseLawStatus;
+  }): import('./types.ts').CaseLawRecord {
+    const rec = updateHomeCaseLawStatus({
+      homePath: this.homeWorkspacePath,
+      id: input.id,
+      status: input.status,
+      now: this.now,
+    });
+    this.emit({ type: 'home_workspace.changed', homeWorkspace: this.getHomeWorkspaceStatus() });
+    void this.syncAssetsNow().catch(() => {});
+    return rec;
+  }
+
+  submitRoomUiCard(input: {
+    readonly roomId: RoomId;
+    readonly messageId: MessageId;
+    readonly cardIndex: number;
+    readonly summary: string;
+    readonly payloadJson?: string;
+  }): UiCardSubmissionRecord {
+    if (!isRoomId(input.roomId)) {
+      throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+    }
+    if (!isMessageId(input.messageId)) {
+      throw new TailAgentError('INVALID_MESSAGE_ID', `Invalid messageId: ${String(input.messageId)}`, 400);
+    }
+    return this.rooms.submitUiCard(input);
+  }
+
+  listRoomUiCardSubmissions(roomId: RoomId): UiCardSubmissionRecord[] {
+    return this.rooms.listUiCardSubmissions(roomId);
+  }
+
+  getAssetSyncStatus(): AssetSyncStatus {
+    const connectedSameAccountPeers = this.storage
+      .listPeers()
+      .filter((p) => this.rooms.isSameAccountPeer(p.peerId) && this.transport.isConnected(p.peerId))
+      .length;
+    return {
+      connectedSameAccountPeers,
+      lastSyncedAt: this.assetSyncState.lastSyncedAt,
+      lastSyncSummary: this.assetSyncState.lastSyncSummary,
+      syncedCaseFiles: this.assetSyncState.syncedCaseFiles,
+      syncedSkillFiles: this.assetSyncState.syncedSkillFiles,
+    };
+  }
+
+  getWorkspaceAssetManifest(actorPeerId?: PeerId): WorkspaceAssetManifest {
+    this.assertStudioOwnerAllowed(actorPeerId);
+    return buildWorkspaceAssetManifest(this.homeWorkspacePath, this.now);
+  }
+
+  pullWorkspaceAssets(input: {
+    readonly paths: readonly string[];
+    readonly actorPeerId?: PeerId;
+  }): WorkspaceAssetPullResult {
+    this.assertStudioOwnerAllowed(input.actorPeerId);
+    return pullWorkspaceAssets({
+      homePath: this.homeWorkspacePath,
+      paths: input.paths,
+    });
+  }
+
+  acceptPushedWorkspaceAssets(input: {
+    readonly files: readonly WorkspaceAssetFilePayload[];
+    readonly actorPeerId?: PeerId;
+  }): { readonly mergedCaseFiles: number; readonly mergedSkillFiles: number; readonly updatedPaths: readonly string[] } {
+    this.assertStudioOwnerAllowed(input.actorPeerId);
+    const merged = mergePulledWorkspaceAssets({
+      homePath: this.homeWorkspacePath,
+      files: input.files,
+    });
+    if (merged.updatedPaths.length > 0) {
+      this.assetSyncState = {
+        lastSyncedAt: this.now(),
+        lastSyncSummary: `Merged ${merged.mergedCaseFiles} case file(s), ${merged.mergedSkillFiles} skill(s)`,
+        syncedCaseFiles: this.assetSyncState.syncedCaseFiles + merged.mergedCaseFiles,
+        syncedSkillFiles: this.assetSyncState.syncedSkillFiles + merged.mergedSkillFiles,
+      };
+      this.emit({ type: 'home_workspace.changed', homeWorkspace: this.getHomeWorkspaceStatus() });
+      this.emit({ type: 'assets.synced', status: this.getAssetSyncStatus() });
+    }
+    return merged;
+  }
+
+  async syncAssetsWithPeer(targetPeerId: PeerId): Promise<{
+    readonly peerId: PeerId;
+    readonly mergedCaseFiles: number;
+    readonly mergedSkillFiles: number;
+    readonly pushedPaths: readonly string[];
+  }> {
+    if (!this.rooms.isSameAccountPeer(targetPeerId)) {
+      throw new TailAgentError(
+        'GUEST_FORBIDDEN',
+        'Workspace asset sync is strictly limited to same-account peers',
+        403,
+      );
+    }
+
+    const localManifestBefore = buildWorkspaceAssetManifest(this.homeWorkspacePath, this.now);
+    const remoteManifest = await this.invokeRemoteStudioRpc<WorkspaceAssetManifest>(
+      targetPeerId,
+      'assets.manifest',
+      {},
+    );
+    const pathsToPull = selectPathsToPullFromManifest(localManifestBefore, remoteManifest);
+    let mergedCaseFiles = 0;
+    let mergedSkillFiles = 0;
+
+    if (pathsToPull.length > 0) {
+      const pulled = await this.invokeRemoteStudioRpc<WorkspaceAssetPullResult>(
+        targetPeerId,
+        'assets.pull',
+        { paths: pathsToPull },
+      );
+      const merged = mergePulledWorkspaceAssets({
+        homePath: this.homeWorkspacePath,
+        files: pulled.files,
+      });
+      mergedCaseFiles += merged.mergedCaseFiles;
+      mergedSkillFiles += merged.mergedSkillFiles;
+    }
+
+    const localManifestAfter = buildWorkspaceAssetManifest(this.homeWorkspacePath, this.now);
+    const pathsToPush = selectPathsToPullFromManifest(remoteManifest, localManifestAfter);
+    const pushedPaths: string[] = [];
+    if (pathsToPush.length > 0) {
+      const localPayloads = pullWorkspaceAssets({
+        homePath: this.homeWorkspacePath,
+        paths: pathsToPush,
+      });
+      if (localPayloads.files.length > 0) {
+        await this.invokeRemoteStudioRpc(targetPeerId, 'assets.push', { files: localPayloads.files });
+        pushedPaths.push(...localPayloads.files.map((f) => f.relativePath));
+      }
+    }
+
+    this.assetSyncState = {
+      lastSyncedAt: this.now(),
+      lastSyncSummary:
+        mergedCaseFiles + mergedSkillFiles + pushedPaths.length > 0
+          ? `Pulled ${mergedCaseFiles} case / ${mergedSkillFiles} skill · pushed ${pushedPaths.length}`
+          : 'Up to date',
+      syncedCaseFiles: this.assetSyncState.syncedCaseFiles + mergedCaseFiles,
+      syncedSkillFiles: this.assetSyncState.syncedSkillFiles + mergedSkillFiles,
+    };
+    if (mergedCaseFiles > 0 || mergedSkillFiles > 0) {
+      this.emit({ type: 'home_workspace.changed', homeWorkspace: this.getHomeWorkspaceStatus() });
+    }
+    this.emit({ type: 'assets.synced', status: this.getAssetSyncStatus() });
+
+    return {
+      peerId: targetPeerId,
+      mergedCaseFiles,
+      mergedSkillFiles,
+      pushedPaths,
+    };
+  }
+
+  async syncAssetsNow(actorPeerId?: PeerId): Promise<AssetSyncStatus> {
+    this.assertStudioOwnerAllowed(actorPeerId);
+    const sameAcctPeers = this.storage
+      .listPeers()
+      .filter((p) => this.rooms.isSameAccountPeer(p.peerId) && this.transport.isConnected(p.peerId));
+    for (const peer of sameAcctPeers) {
+      await this.syncAssetsWithPeer(peer.peerId).catch((err) => {
+        this.logger.warn('Same-account asset sync failed for peer', {
+          peerId: peer.peerId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }
+    if (sameAcctPeers.length === 0) {
+      this.assetSyncState = {
+        ...this.assetSyncState,
+        lastSyncedAt: this.now(),
+        lastSyncSummary: 'No connected same-account peers',
+      };
+      this.emit({ type: 'assets.synced', status: this.getAssetSyncStatus() });
+    }
+    return this.getAssetSyncStatus();
+  }
+
+  listBrainPlanSummaries(): readonly BrainPlanSummary[] {
+    return this.brainPlanner.listPlanSummaries();
+  }
+
+  listStudioWatches(actorPeerId?: PeerId): StudioWatchRecord[] {
+    this.assertStudioOwnerAllowed(actorPeerId);
+    return this.studioWatches.listWatches();
+  }
+
+  listStudioWatchAlerts(actorPeerId?: PeerId): StudioWatchAlert[] {
+    this.assertStudioOwnerAllowed(actorPeerId);
+    return this.studioWatches.listAlerts({ activeOnly: true });
+  }
+
+  createStudioWatch(input: CreateStudioWatchInput, actorPeerId?: PeerId): StudioWatchRecord {
+    this.assertStudioOwnerAllowed(actorPeerId, input.roomId ?? undefined);
+    return this.studioWatches.createWatch(input);
+  }
+
+  toggleStudioWatch(watchId: string, paused?: boolean, actorPeerId?: PeerId): StudioWatchRecord {
+    this.assertStudioOwnerAllowed(actorPeerId);
+    return this.studioWatches.toggleWatch(watchId, paused);
+  }
+
+  deleteStudioWatch(watchId: string, actorPeerId?: PeerId): { readonly ok: true; readonly watchId: string } {
+    this.assertStudioOwnerAllowed(actorPeerId);
+    return this.studioWatches.deleteWatch(watchId);
+  }
+
+  async runStudioWatchNow(watchId: string, actorPeerId?: PeerId): Promise<{
+    readonly watch: StudioWatchRecord;
+    readonly alert?: StudioWatchAlert;
+    readonly digest?: string;
+  }> {
+    this.assertStudioOwnerAllowed(actorPeerId);
+    return this.studioWatches.runWatchNow(watchId);
+  }
+
+  resolveStudioWatchAlert(alertId: string, actorPeerId?: PeerId): boolean {
+    this.assertStudioOwnerAllowed(actorPeerId);
+    return this.studioWatches.resolveAlert(alertId);
+  }
+
+  retrieveCaseLaw(input: {
+    readonly repoSlug?: string;
+    readonly query: string;
+    readonly limit?: number;
+    readonly incrementHits?: boolean;
+  }): readonly RetrievedCaseLawEntry[] {
+    const results = retrieveHomeCaseLaw({
+      homePath: this.homeWorkspacePath,
+      ...(input.repoSlug !== undefined ? { repoSlug: input.repoSlug } : {}),
+      query: input.query,
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      ...(input.incrementHits !== undefined ? { incrementHits: input.incrementHits } : {}),
+      now: this.now,
+    });
+    if (input.incrementHits && results.length > 0) {
+      this.emit({ type: 'home_workspace.changed', homeWorkspace: this.getHomeWorkspaceStatus() });
+    }
+    return results;
+  }
+
+  createBrainPlan(input: CreateBrainPlanInput): Promise<BrainPlanCallResult> {
+    return this.brainPlanner.createPlan(input);
+  }
+
+  patchBrainPlanSpec(input: PatchPlanSpecInput): BrainPlanCallResult {
+    return this.brainPlanner.patchSpec(input);
+  }
+
+  reviseBrainPlan(input: ReviseBrainPlanInput): Promise<BrainPlanCallResult> {
+    return this.brainPlanner.revisePlan(input);
+  }
+
+  getBrainPlan(planId: string): import('./types.ts').BrainPlanArtifact | null {
+    return this.brainPlanner.store.get(planId);
+  }
+
+  listBrainPlans(): readonly import('./types.ts').BrainPlanArtifact[] {
+    return this.brainPlanner.store.list();
+  }
+
+  executeBrainPlan(input: ExecuteBrainPlanInput): Promise<import('./types.ts').BrainPlanExecutionResult> {
+    return this.brainPlanner.executePlan(input);
+  }
+
+  cancelBrainPlan(planId: string): import('./types.ts').BrainPlanArtifact {
+    return this.brainPlanner.cancelPlan(planId);
+  }
+
+  updateTaskProgressFromHand(input: {
+    readonly taskId: TaskId;
+    readonly action: 'set_status' | 'update_step' | 'add_step';
+    readonly summary?: string;
+    readonly stepId?: string;
+    readonly title?: string;
+    readonly status?: TaskPlanStepStatus;
+    readonly evidence?: string;
+  }): { readonly ok: true; readonly rev: number; readonly stepsDone: number; readonly stepsTotal: number } {
+    const existing = this.storage.assets.getTask(input.taskId);
+    if (!existing) {
+      throw new TailAgentError('TASK_NOT_FOUND', `Task not found: ${input.taskId}`, 404);
+    }
+    const nowMs = this.now();
+    if (input.action === 'set_status') {
+      const cleanSummary = (input.summary ?? '').replace(/\s+/g, ' ').trim().slice(0, 180);
+      const updated = this.storage.assets.updateTaskExecutionState(input.taskId, {
+        ...(cleanSummary ? { statusSummary: cleanSummary } : {}),
+        lastActivityAt: nowMs,
+        updatedAt: nowMs,
+      });
+      this.emit({ type: 'task.updated', roomId: updated.roomId, task: updated });
+      return {
+        ok: true,
+        rev: updated.currentRev,
+        stepsDone: updated.planSteps.filter((s) => s.status === 'done' || s.status === 'skipped').length,
+        stepsTotal: updated.planSteps.length,
+      };
+    }
+    if (input.action === 'add_step') {
+      const title = (input.title ?? input.summary ?? '').trim();
+      if (!title) throw new TailAgentError('INVALID_STEP', 'Step title required', 400);
+      const updated = this.workspaceManager.addTaskPlanStep({
+        taskId: input.taskId,
+        title,
+        ...(input.status ? { status: input.status } : {}),
+      });
+      return {
+        ok: true,
+        rev: updated.currentRev,
+        stepsDone: updated.planSteps.filter((s) => s.status === 'done' || s.status === 'skipped').length,
+        stepsTotal: updated.planSteps.length,
+      };
+    }
+    const stepId = input.stepId?.trim();
+    if (!stepId) throw new TailAgentError('INVALID_STEP', 'stepId required for update_step', 400);
+    const updated = this.workspaceManager.updateTaskPlanStep({
+      taskId: input.taskId,
+      stepId,
+      ...(input.status ? { status: input.status } : {}),
+      ...(input.title ? { title: input.title } : {}),
+      ...(input.evidence !== undefined ? { evidence: input.evidence } : {}),
+    });
+    return {
+      ok: true,
+      rev: updated.currentRev,
+      stepsDone: updated.planSteps.filter((s) => s.status === 'done' || s.status === 'skipped').length,
+      stepsTotal: updated.planSteps.length,
+    };
   }
 
   updateNodeSettings(patch: Partial<NodeAgentSettings>): NodeAgentSettings {

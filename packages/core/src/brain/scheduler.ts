@@ -1,15 +1,23 @@
 import { randomBytes } from 'node:crypto';
+import { formatCaseLawHintsForBrain, retrieveCaseLaw } from '../case-law.ts';
 import { computeGitPatchId } from '../maintenance/merge-stack.ts';
 import {
   applyPlanMarkerDirectives,
-  buildHandPlanInstructions,
   mergeBrainRefinedPlanSteps,
   parsePlanMarkersFromLine,
   stripPlanMarkerLines,
 } from '../plan-progress.ts';
 import type { PlaybookRegistry } from '../playbooks.ts';
+import { scanWorkspaceSkillsIndex } from '../skills-index.ts';
+import type { ToolKernelHandle, TailAgentToolRole } from '../tool-kernel-server.ts';
+import {
+  formatSteersForPrompt,
+  type TaskRuntimeTelemetry,
+  type TaskTelemetryRegistry,
+} from '../task-telemetry.ts';
 import type { TailAgentStorage } from '../storage.ts';
 import {
+  deriveProjectSlug,
   isRecord,
   noopLogger,
   parseChainId,
@@ -36,7 +44,7 @@ import {
 import { HandRunnerRegistry, type HandEvent, type HandRunner, type HandTurnResult } from '../hand/runner.ts';
 import { TaskTraceRecorder, type TaskTracePublisher } from '../hand/trace-adapter.ts';
 import { makeHandSessionId } from '../workspace-store.ts';
-import type { DeterministicControlShell, StaleRecoverySummary } from './control-shell.ts';
+import type { DeterministicControlShell, ProposedBrainPlan, StaleRecoverySummary } from './control-shell.ts';
 import { verifyGitDirectory } from './git-worktree.ts';
 import type { BrainPreflightRunner } from './preflight.ts';
 
@@ -187,6 +195,8 @@ interface ActiveTaskRun {
 
 export interface BrainSchedulerCallbacks {
   readonly getNodeSettings: () => NodeAgentSettings;
+  readonly getHomeWorkspacePath?: () => string;
+  readonly mintToolHandle?: (ctx: { readonly role: TailAgentToolRole; readonly roomId?: RoomId; readonly taskId?: TaskId }) => ToolKernelHandle | null;
   readonly onTaskUpdated: (roomId: RoomId, task: TaskRecord) => void;
   readonly onHandSessionUpdated: (session: HandSessionRecord) => void;
   readonly onWorkspacesUpdated: (projects: readonly ProjectRecord[], workspaces: readonly WorkspaceRecord[]) => void;
@@ -211,6 +221,7 @@ export interface BrainSchedulerCallbacks {
     readonly trace?: AgentExecutionTrace;
     readonly terminal?: boolean;
   }) => void;
+  readonly onTaskTelemetry?: (telemetry: TaskRuntimeTelemetry) => void;
 }
 
 export class BrainScheduler {
@@ -220,6 +231,7 @@ export class BrainScheduler {
   private readonly playbooks: PlaybookRegistry;
   private readonly preflightRunner: BrainPreflightRunner;
   private readonly handRunnerRegistry: HandRunnerRegistry;
+  private readonly telemetry?: TaskTelemetryRegistry;
   private readonly callbacks: BrainSchedulerCallbacks;
   private readonly logger: Logger;
   private readonly now: () => number;
@@ -234,6 +246,7 @@ export class BrainScheduler {
     readonly preflightRunner: BrainPreflightRunner;
     readonly handRunner?: HandRunner;
     readonly handRunnerRegistry?: HandRunnerRegistry;
+    readonly telemetry?: TaskTelemetryRegistry;
     readonly callbacks: BrainSchedulerCallbacks;
     readonly logger?: Logger;
     readonly now?: () => number;
@@ -252,6 +265,9 @@ export class BrainScheduler {
       throw new Error('BrainScheduler requires handRunner or handRunnerRegistry');
     }
     this.callbacks = options.callbacks;
+    if (options.telemetry) {
+      this.telemetry = options.telemetry;
+    }
     this.logger = options.logger ?? noopLogger;
     this.now = options.now ?? Date.now;
   }
@@ -381,7 +397,10 @@ export class BrainScheduler {
     return session;
   }
 
-  async runTask(taskId: TaskId): Promise<TaskRecord> {
+  async runTask(
+    taskId: TaskId,
+    options?: { readonly verifiedPlan?: ProposedBrainPlan; readonly skipPreflight?: boolean },
+  ): Promise<TaskRecord> {
     const initialTask = this.storage.assets.getTask(taskId);
     if (!initialTask) {
       throw new TailAgentError('TASK_NOT_FOUND', `Task not found: ${taskId}`, 404);
@@ -411,7 +430,7 @@ export class BrainScheduler {
       stoppedByUser: false,
     };
 
-    const execution = this.executeTaskInternal(taskId, runState);
+    const execution = this.executeTaskInternal(taskId, runState, options);
     const mutableRun = runState as { done: Promise<TaskRecord> };
     mutableRun.done = execution;
     this.activeRuns.set(taskId, runState);
@@ -425,7 +444,11 @@ export class BrainScheduler {
     }
   }
 
-  private async executeTaskInternal(taskId: TaskId, runState: ActiveTaskRun): Promise<TaskRecord> {
+  private async executeTaskInternal(
+    taskId: TaskId,
+    runState: ActiveTaskRun,
+    options?: { readonly verifiedPlan?: ProposedBrainPlan; readonly skipPreflight?: boolean },
+  ): Promise<TaskRecord> {
     const task0 = this.storage.assets.getTask(taskId);
     if (!task0) {
       throw new TailAgentError('TASK_NOT_FOUND', `Task not found: ${taskId}`, 404);
@@ -507,6 +530,14 @@ export class BrainScheduler {
         updatedAt: failNowMs,
       });
       const finalTraceFail = recorder?.complete(stopped ? 'stopped' : 'error');
+      if (this.telemetry) {
+        const doneTel = this.telemetry.finishTask(taskId, {
+          status: stopped ? 'stopped' : 'failed',
+          summary: errMsg,
+          finishedAt: failNowMs,
+        });
+        this.callbacks.onTaskTelemetry?.(doneTel);
+      }
       this.callbacks.onTaskRunEvent?.({
         task: finalTask,
         ...(finalTraceFail ? { trace: finalTraceFail } : {}),
@@ -583,18 +614,22 @@ export class BrainScheduler {
         `Playbook ${currentTask.playbookName} · rev ${revision.rev}`,
       );
 
-      const preflightResult = await this.preflightRunner.plan({
-        task: currentTask,
-        revision,
-        ...(previousRevision ? { previousRevision } : {}),
-        playbook,
-        project,
-        workspace: boundWs,
-        projectWorkspaces,
-        candidateSessions,
-        brainModel,
-        signal: runState.abort.signal,
-      });
+      const homeWorkspacePath = this.callbacks.getHomeWorkspacePath?.();
+      const preflightResult = options?.skipPreflight && options.verifiedPlan
+        ? { plan: options.verifiedPlan, fallbackUsed: false }
+        : await this.preflightRunner.plan({
+            task: currentTask,
+            revision,
+            ...(previousRevision ? { previousRevision } : {}),
+            playbook,
+            project,
+            workspace: boundWs,
+            projectWorkspaces,
+            candidateSessions,
+            brainModel,
+            ...(homeWorkspacePath ? { homeWorkspacePath } : {}),
+            signal: runState.abort.signal,
+          });
 
       if (runState.abort.signal.aborted || runState.stoppedByUser) {
         return failTask('Stopped by user', true);
@@ -636,11 +671,36 @@ export class BrainScheduler {
       }
 
       let execWorkspace = finalPlan.targetWorkspace;
+      const mountedSections: string[] = [];
+      if (homeWorkspacePath) {
+        const repoSlug = deriveProjectSlug(project);
+        const query = `${currentTask.title} ${currentTask.playbookName} ${revision.specMarkdown.slice(0, 600)}`;
+        if (currentTask.mode === 'verify_only') {
+          const reviewCases = retrieveCaseLaw({
+            homePath: homeWorkspacePath,
+            repoSlug,
+            query,
+            limit: 4,
+            incrementHits: true,
+            dedupKey: taskId,
+            now: this.now,
+          });
+          const caseLawHints = formatCaseLawHintsForBrain(reviewCases);
+          if (caseLawHints) mountedSections.push(caseLawHints);
+        }
+        const skillSlugs = scanWorkspaceSkillsIndex(homeWorkspacePath).slice(0, 8).map((s) => s.slug);
+        if (skillSlugs.length > 0) {
+          mountedSections.push(`Skills (pull on demand via ta_catalog read): ${skillSlugs.join(', ')}`);
+        }
+      }
+      const progressHint = currentTask.planSteps.length > 0
+        ? `Progress: call ta_hand_progress (set_status/update_step/add_step). Steps: ${currentTask.planSteps.map((s) => `${s.id}:${s.status}`).join(', ')}`
+        : 'Progress: call ta_hand_progress (set_status/update_step/add_step).';
       let handPrompt = [
         finalPlan.executionBrief,
-        '',
-        buildHandPlanInstructions(currentTask.planSteps),
-      ].join('\n');
+        ...mountedSections,
+        progressHint,
+      ].join('\n\n');
       let reusedSession = false;
 
       const runSingleHandTurn = async (opts: {
@@ -701,10 +761,23 @@ export class BrainScheduler {
         });
 
         recorder?.setPhase(opts.phaseLabel, true);
+        if (this.telemetry) {
+          const startedTel = this.telemetry.startTask({
+            taskId,
+            model: handModel,
+            activity: opts.phaseLabel,
+            startedAt: this.now(),
+          });
+          this.callbacks.onTaskTelemetry?.(startedTel);
+        }
         this.callbacks.onTaskRunEvent?.({
           task: currentTask,
           phase: opts.phaseLabel,
         });
+
+        const drainedSteers = this.telemetry?.drainPendingSteers(taskId, this.now()) ?? [];
+        const steerAddon = formatSteersForPrompt(drainedSteers);
+        const turnPrompt = steerAddon ? `${opts.prompt}\n\n${steerAddon}` : opts.prompt;
 
         let planLineBuf = '';
         let lastAutoHeartbeatAt = 0;
@@ -748,21 +821,36 @@ export class BrainScheduler {
           }
         };
 
-        const result = await handRunner.runTurn(
-          {
-            handSessionId: session.handSessionId,
-            taskId,
-            workspacePath: opts.workspace.path,
-            ...(opts.existingSession?.externalConvId ? { externalConvId: opts.existingSession.externalConvId } : {}),
-            model: handModel,
-            mode: opts.mode,
-            sandbox: opts.sandbox,
-            dangerouslySkipPermissions: opts.dangerouslySkipPermissions,
-            prompt: opts.prompt,
-            signal: runState.abort.signal,
-          },
-          (event) => {
+        const toolRole: TailAgentToolRole = opts.mode === 'plan' ? 'hand-ro' : 'hand-rw';
+        const toolHandle = this.callbacks.mintToolHandle?.({
+          role: toolRole,
+          roomId: room.roomId,
+          taskId,
+        }) ?? null;
+
+        let result: HandTurnResult;
+        try {
+          result = await handRunner.runTurn(
+            {
+              handSessionId: session.handSessionId,
+              taskId,
+              workspacePath: opts.workspace.path,
+              ...(opts.existingSession?.externalConvId ? { externalConvId: opts.existingSession.externalConvId } : {}),
+              model: handModel,
+              mode: opts.mode,
+              sandbox: opts.sandbox,
+              dangerouslySkipPermissions: opts.dangerouslySkipPermissions,
+              ...(homeWorkspacePath ? { addDirs: [homeWorkspacePath] } : {}),
+              ...(toolHandle ? { env: toolHandle.env } : {}),
+              prompt: turnPrompt,
+              signal: runState.abort.signal,
+            },
+            (event) => {
             recorder?.recordHandEvent(event);
+            if (this.telemetry) {
+              const tel = this.telemetry.recordHandEvent(taskId, event, { model: handModel, ts: this.now() });
+              this.callbacks.onTaskTelemetry?.(tel);
+            }
             if (event.kind === 'init') {
               const initMs = this.now();
               session = this.updateSession(session.handSessionId, {
@@ -821,6 +909,9 @@ export class BrainScheduler {
             }
           },
         );
+        } finally {
+          toolHandle?.revoke();
+        }
         if (planLineBuf) {
           ingestPlanLine(planLineBuf);
           planLineBuf = '';
@@ -831,17 +922,16 @@ export class BrainScheduler {
           }
         }
 
+        const cleanSessionReply = result.status === 'completed'
+          ? (stripPlanMarkerLines(result.replyText) || result.replyText)
+          : (result.errorMessage ?? 'Stopped');
         const doneMs = this.now();
         session = this.updateSession(session.handSessionId, {
           ...(result.externalConvId ? { externalConvId: result.externalConvId } : {}),
           status: 'idle',
           pid: null,
           turnCount: result.status === 'completed' ? session.turnCount + 1 : session.turnCount,
-          lastSummary: summarizeText(
-            result.status === 'completed' ? result.replyText : (result.errorMessage ?? 'Stopped'),
-            result.status,
-            240,
-          ),
+          lastSummary: summarizeText(cleanSessionReply, result.status, 240),
           lastHeartbeatAt: doneMs,
         });
         activeSession = session;
@@ -904,6 +994,7 @@ export class BrainScheduler {
               ? { mode: 'auto' as const, sandbox: false, dangerouslySkipPermissions: true }
               : { mode: 'auto' as const, sandbox: true, dangerouslySkipPermissions: false };
 
+        const cleanPhase1Findings = stripPlanMarkerLines(reproTurn.result.replyText) || reproTurn.result.replyText || '(no Phase 1 summary)';
         const fixTurn = await runSingleHandTurn({
           workspace: execWorkspace,
           role: 'writer',
@@ -911,14 +1002,12 @@ export class BrainScheduler {
           sandbox: writeFlags.sandbox,
           dangerouslySkipPermissions: writeFlags.dangerouslySkipPermissions,
           prompt: [
-            handPrompt,
-            '',
-            '## Phase 2 (Isolated Fix Worktree)',
-            `You are now in isolated worktree branch \`${promoted.branch}\`. Main branch must remain untouched.`,
-            '',
-            '### Phase 1 Findings',
-            reproTurn.result.replyText || '(no Phase 1 summary)',
-          ].join('\n'),
+            `# Phase 2 Fix: ${currentTask.title} (${promoted.branch})`,
+            'Isolated worktree branch; keep main untouched. Implement fix + run verification tests.',
+            '## Phase 1 Findings',
+            cleanPhase1Findings,
+            progressHint,
+          ].join('\n\n'),
           phaseLabel: `Hand 执行 (${handRunner.kind} · ${promoted.branch})`,
         });
 
@@ -951,7 +1040,15 @@ export class BrainScheduler {
           ? finalPlan.sessionAction.session.role
           : finalPlan.sessionAction.role;
 
-        if (previousRevision && existingSession) {
+        if (existingSession?.externalConvId) {
+          // Strictly delta-only prompt on warm resumed Hand sessions (`--resume`).
+          const deltaSummary = revision.changeNote?.trim()
+            || (previousRevision ? revision.specMarkdown.trim().slice(0, 600) : finalPlan.executionBrief.slice(0, 600));
+          handPrompt = [
+            `Follow-up (rev ${revision.rev}): ${deltaSummary}`,
+            `Progress: call ta_hand_progress (set_status/update_step).`,
+          ].join('\n');
+        } else if (previousRevision && existingSession) {
           handPrompt = [
             `Follow-up revision (rev ${revision.rev}, previous rev ${previousRevision.rev}):`,
             revision.changeNote ? `Change note: ${revision.changeNote}` : '',
@@ -1126,6 +1223,14 @@ export class BrainScheduler {
       });
 
       const finalTrace = recorder?.complete(isolationError ? 'error' : 'completed');
+      if (this.telemetry) {
+        const doneTel = this.telemetry.finishTask(taskId, {
+          status: isolationError ? 'error' : 'completed',
+          summary: cleanedReply,
+          finishedAt: completedNowMs,
+        });
+        this.callbacks.onTaskTelemetry?.(doneTel);
+      }
       this.callbacks.onTaskRunEvent?.({
         task: completedTask,
         ...(finalTrace ? { trace: finalTrace } : {}),

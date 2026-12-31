@@ -235,7 +235,7 @@ test('v0.7.0 Brain/Hand live plan marker streaming, deduplication, and guest 403
   const fakeHand = {
     kind: 'agy',
     async runTurn(spec, onEvent) {
-      assert.ok(spec.prompt.includes('TAILAGENT_PLAN_STEP'), 'Hand brief must include Plan marker instructions');
+      assert.ok(spec.prompt.includes('ta_hand_progress'), 'Hand brief must point to ta_hand_progress tool (no 197t marker prose)');
       assert.ok(spec.prompt.includes('step_1'), 'Hand brief must include seeded step IDs');
       onEvent({ kind: 'init', externalConvId: 'conv-plan-1', pid: null, model: 'mock', cwd: spec.workspacePath });
       onEvent({

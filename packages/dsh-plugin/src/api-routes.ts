@@ -12,12 +12,15 @@ import {
   isKnockId,
   isMemberId,
   isMergeStrategy,
+  isMessageId,
   isNodePermissionPreset,
   isPeerId,
+  isPlanId,
   isProjectId,
   isRecord,
   isRoomId,
   isSha256Hex,
+  isStudioWatchKind,
   isTaskId,
   isTaskMode,
   isTaskPlanStepStatus,
@@ -938,6 +941,244 @@ async function dispatchRpc(
       return node.taskInspect({ taskId: input.taskId.trim() });
     }
 
+    case 'task.changes': {
+      if (typeof input.taskId !== 'string' || !input.taskId.trim()) {
+        throw new TailAgentError('INVALID_TASK_ID', 'taskId is required', 400);
+      }
+      if (input.peerId !== undefined && !isPeerId(input.peerId)) {
+        throw new TailAgentError('INVALID_PEER_ID', `Invalid peerId: ${String(input.peerId)}`, 400);
+      }
+      return node.getTaskChanges({
+        taskId: input.taskId.trim(),
+        ...(input.peerId !== undefined ? { peerId: input.peerId } : {}),
+        ...(typeof input.maxFileDiffBytes === 'number' ? { maxFileDiffBytes: input.maxFileDiffBytes } : {}),
+        ...(typeof input.maxTotalDiffBytes === 'number' ? { maxTotalDiffBytes: input.maxTotalDiffBytes } : {}),
+      });
+    }
+
+    case 'task.continueWithFeedback': {
+      if (typeof input.taskId !== 'string' || !input.taskId.trim()) {
+        throw new TailAgentError('INVALID_TASK_ID', 'taskId is required', 400);
+      }
+      if (typeof input.message !== 'string' || !input.message.trim()) {
+        throw new TailAgentError('INVALID_REQUEST', 'Feedback message is required', 400);
+      }
+      if (input.peerId !== undefined && !isPeerId(input.peerId)) {
+        throw new TailAgentError('INVALID_PEER_ID', `Invalid peerId: ${String(input.peerId)}`, 400);
+      }
+      return node.continueTaskWithFeedback({
+        taskId: input.taskId.trim(),
+        message: input.message,
+        ...(typeof input.filePath === 'string' && input.filePath.trim() ? { filePath: input.filePath.trim() } : {}),
+        ...(typeof input.lineRef === 'string' && input.lineRef.trim() ? { lineRef: input.lineRef.trim() } : {}),
+        ...(input.peerId !== undefined ? { peerId: input.peerId } : {}),
+      });
+    }
+
+    case 'task.land': {
+      if (typeof input.taskId !== 'string' || !input.taskId.trim()) {
+        throw new TailAgentError('INVALID_TASK_ID', 'taskId is required', 400);
+      }
+      if (input.mode !== 'merge' && input.mode !== 'pr') {
+        throw new TailAgentError('INVALID_REQUEST', 'mode must be "merge" or "pr"', 400);
+      }
+      if (input.peerId !== undefined && !isPeerId(input.peerId)) {
+        throw new TailAgentError('INVALID_PEER_ID', `Invalid peerId: ${String(input.peerId)}`, 400);
+      }
+      if (input.strategy !== undefined && !isMergeStrategy(input.strategy)) {
+        throw new TailAgentError('INVALID_STRATEGY', `Invalid merge strategy: ${String(input.strategy)}`, 400);
+      }
+      return node.landTask({
+        taskId: input.taskId.trim(),
+        mode: input.mode,
+        confirmed: input.confirmed === true,
+        ...(input.strategy !== undefined ? { strategy: input.strategy } : {}),
+        ...(typeof input.baseBranch === 'string' || input.baseBranch === null ? { baseBranch: input.baseBranch } : {}),
+        ...(typeof input.prTitle === 'string' ? { prTitle: input.prTitle } : {}),
+        ...(typeof input.prBody === 'string' ? { prBody: input.prBody } : {}),
+        ...(input.peerId !== undefined ? { peerId: input.peerId } : {}),
+      });
+    }
+
+    case 'task.cleanupWorktree': {
+      if (typeof input.taskId !== 'string' || !input.taskId.trim()) {
+        throw new TailAgentError('INVALID_TASK_ID', 'taskId is required', 400);
+      }
+      if (input.peerId !== undefined && !isPeerId(input.peerId)) {
+        throw new TailAgentError('INVALID_PEER_ID', `Invalid peerId: ${String(input.peerId)}`, 400);
+      }
+      return node.cleanupTaskWorktree({
+        taskId: input.taskId.trim(),
+        force: input.force === true,
+        ...(input.peerId !== undefined ? { peerId: input.peerId } : {}),
+      });
+    }
+
+    case 'task.liveTail': {
+      if (typeof input.taskId !== 'string' || !input.taskId.trim()) {
+        throw new TailAgentError('INVALID_TASK_ID', 'taskId is required', 400);
+      }
+      if (input.peerId !== undefined && !isPeerId(input.peerId)) {
+        throw new TailAgentError('INVALID_PEER_ID', `Invalid peerId: ${String(input.peerId)}`, 400);
+      }
+      return node.getTaskLiveTail({
+        taskId: input.taskId.trim(),
+        ...(typeof input.sinceSeq === 'number' && Number.isFinite(input.sinceSeq) ? { sinceSeq: input.sinceSeq } : {}),
+        ...(typeof input.limit === 'number' && Number.isFinite(input.limit) ? { limit: input.limit } : {}),
+        ...(input.peerId !== undefined ? { peerId: input.peerId } : {}),
+      });
+    }
+
+    case 'task.steer': {
+      if (typeof input.taskId !== 'string' || !input.taskId.trim()) {
+        throw new TailAgentError('INVALID_TASK_ID', 'taskId is required', 400);
+      }
+      if (typeof input.message !== 'string' || !input.message.trim()) {
+        throw new TailAgentError('INVALID_REQUEST', 'Steer message is required', 400);
+      }
+      if (input.peerId !== undefined && !isPeerId(input.peerId)) {
+        throw new TailAgentError('INVALID_PEER_ID', `Invalid peerId: ${String(input.peerId)}`, 400);
+      }
+      return node.steerTask({
+        taskId: input.taskId.trim(),
+        message: input.message,
+        ...(input.peerId !== undefined ? { peerId: input.peerId } : {}),
+      });
+    }
+
+    case 'room.uiCardSubmit': {
+      if (!isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      if (!isMessageId(input.messageId)) {
+        throw new TailAgentError('INVALID_MESSAGE_ID', `Invalid messageId: ${String(input.messageId)}`, 400);
+      }
+      if (typeof input.summary !== 'string' || !input.summary.trim()) {
+        throw new TailAgentError('INVALID_REQUEST', 'summary is required', 400);
+      }
+      const cardIndex = typeof input.cardIndex === 'number' && Number.isFinite(input.cardIndex)
+        ? Math.max(0, Math.floor(input.cardIndex))
+        : 0;
+      return node.submitRoomUiCard({
+        roomId: input.roomId,
+        messageId: input.messageId,
+        cardIndex,
+        summary: input.summary,
+        ...(typeof input.payloadJson === 'string' ? { payloadJson: input.payloadJson } : {}),
+      });
+    }
+
+    case 'assets.syncNow':
+      return node.syncAssetsNow();
+
+    case 'caseLaw.record': {
+      if (
+        typeof input.trigger !== 'string' ||
+        typeof input.wrongMove !== 'string' ||
+        typeof input.ruling !== 'string' ||
+        typeof input.evidence !== 'string'
+      ) {
+        throw new TailAgentError('INVALID_REQUEST', 'trigger, wrongMove, ruling, and evidence are required', 400);
+      }
+      return node.recordCaseLaw({
+        ...(typeof input.scope === 'string' && input.scope.trim() ? { scope: input.scope.trim() } : {}),
+        trigger: input.trigger,
+        wrongMove: input.wrongMove,
+        ruling: input.ruling,
+        evidence: input.evidence,
+      });
+    }
+
+    case 'watch.list':
+      return {
+        watches: node.listStudioWatches(),
+        alerts: node.listStudioWatchAlerts(),
+      };
+
+    case 'watch.create': {
+      if (!isStudioWatchKind(input.kind)) {
+        throw new TailAgentError('INVALID_WATCH_KIND', `Invalid watch kind: ${String(input.kind)}`, 400);
+      }
+      if (typeof input.name !== 'string' || !input.name.trim()) {
+        throw new TailAgentError('INVALID_WATCH_NAME', 'name is required', 400);
+      }
+      if (input.roomId !== undefined && input.roomId !== null && !isRoomId(input.roomId)) {
+        throw new TailAgentError('INVALID_ROOM_ID', `Invalid roomId: ${String(input.roomId)}`, 400);
+      }
+      return node.createStudioWatch({
+        kind: input.kind,
+        name: input.name,
+        ...(input.roomId !== undefined ? { roomId: input.roomId } : {}),
+        ...(typeof input.taskId === 'string' ? { taskId: input.taskId } : {}),
+        ...(typeof input.workDir === 'string' ? { workDir: input.workDir } : {}),
+        ...(typeof input.prRef === 'string' ? { prRef: input.prRef } : {}),
+        ...(typeof input.intervalMs === 'number' && Number.isFinite(input.intervalMs) ? { intervalMs: input.intervalMs } : {}),
+        ...(input.preset === 'workspace_hygiene' ? { preset: 'workspace_hygiene' } : {}),
+        ...(typeof input.autoFixPrompt === 'string' ? { autoFixPrompt: input.autoFixPrompt } : {}),
+        ...(typeof input.maxAttempts === 'number' && Number.isFinite(input.maxAttempts) ? { maxAttempts: input.maxAttempts } : {}),
+      });
+    }
+
+    case 'watch.toggle': {
+      if (typeof input.watchId !== 'string' || !input.watchId.trim()) {
+        throw new TailAgentError('INVALID_WATCH_ID', 'watchId is required', 400);
+      }
+      return node.toggleStudioWatch(
+        input.watchId,
+        typeof input.paused === 'boolean' ? input.paused : undefined,
+      );
+    }
+
+    case 'watch.delete': {
+      if (typeof input.watchId !== 'string' || !input.watchId.trim()) {
+        throw new TailAgentError('INVALID_WATCH_ID', 'watchId is required', 400);
+      }
+      return node.deleteStudioWatch(input.watchId);
+    }
+
+    case 'watch.runNow': {
+      if (typeof input.watchId !== 'string' || !input.watchId.trim()) {
+        throw new TailAgentError('INVALID_WATCH_ID', 'watchId is required', 400);
+      }
+      return node.runStudioWatchNow(input.watchId);
+    }
+
+    case 'watch.resolveAlert': {
+      if (typeof input.alertId !== 'string' || !input.alertId.trim()) {
+        throw new TailAgentError('INVALID_ALERT_ID', 'alertId is required', 400);
+      }
+      return { ok: node.resolveStudioWatchAlert(input.alertId) };
+    }
+
+    case 'plan.execute': {
+      if (!isPlanId(input.planId)) {
+        throw new TailAgentError('INVALID_PLAN_ID', 'Valid planId is required', 400);
+      }
+      const modeVal = input.mode === 'read' || input.mode === 'write' || input.mode === 'blind-review'
+        ? input.mode
+        : undefined;
+      const res = await node.executeBrainPlan({
+        planId: input.planId,
+        ...(modeVal ? { mode: modeVal } : {}),
+        ...(isRoomId(input.roomId) ? { boardRoomId: input.roomId } : {}),
+      });
+      return {
+        planId: res.planId,
+        taskId: res.taskId,
+        placementOutcome: res.placementOutcome,
+        reusedSession: res.reusedSession,
+        summary: res.summary,
+      };
+    }
+
+    case 'plan.cancel': {
+      if (!isPlanId(input.planId)) {
+        throw new TailAgentError('INVALID_PLAN_ID', 'Valid planId is required', 400);
+      }
+      const updated = node.cancelBrainPlan(input.planId);
+      return { ok: true as const, planId: updated.planId, status: 'cancelled' as const };
+    }
+
     default:
       throw new TailAgentError('UNKNOWN_ACTION', `Unknown TailAgent RPC action: ${String(action)}`, 404);
   }
@@ -1018,6 +1259,23 @@ const VALID_ACTIONS = new Set<string>([
   'forceCloseEphemeralBoard',
   'listLocalTaskPool',
   'inspectTaskPoolEntry',
+  'task.changes',
+  'task.continueWithFeedback',
+  'task.land',
+  'task.cleanupWorktree',
+  'task.liveTail',
+  'task.steer',
+  'room.uiCardSubmit',
+  'assets.syncNow',
+  'caseLaw.record',
+  'watch.list',
+  'watch.create',
+  'watch.toggle',
+  'watch.delete',
+  'watch.runNow',
+  'watch.resolveAlert',
+  'plan.execute',
+  'plan.cancel',
 ]);
 
 const MAX_RPC_BODY_BYTES = 512 * 1024;

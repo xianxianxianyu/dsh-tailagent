@@ -9,6 +9,11 @@ import type {
   AgentTraceStepStatus,
   AgentWakeApprovalRecord,
   AgentWorkingStatus,
+  AssetSyncStatus,
+  BrainPlanSummary,
+  CaseLawRecord,
+  CaseLawStatus,
+  ContextOrchestrationSummary,
   DiscoveredLanInvite,
   DiscoveredPeer,
   DismatchTombstone,
@@ -77,18 +82,38 @@ import type {
   RoomWakeRotationReason,
   RoomWorkspaceBinding,
   RoomWorkspaceBindingView,
+  StudioWatchAlert,
+  StudioWatchKind,
+  StudioWatchRecord,
+  StudioWatchStatus,
   TailAgentEvent,
   TailAgentStateSnapshot,
+  TaskChangesResult,
+  TaskCleanupWorktreeResult,
+  TaskDeliveryArtifact,
   TaskDetail,
+  TaskFileChange,
+  TaskFileChangeStatus,
+  TaskLandMode,
+  TaskLandResult,
+  TaskLiveTailLine,
+  TaskLiveTailResult,
+  TaskLiveTailStream,
   TaskMode,
   TaskPlanProgress,
   TaskPlanStep,
   TaskPlanStepStatus,
+  TaskProjectionTelemetry,
   TaskRecord,
   TaskReviewVerdict,
   TaskRevisionAuthorKind,
   TaskRevisionRecord,
+  TaskRuntimeTelemetry,
   TaskStatus,
+  TaskSteerEntry,
+  TaskUsageMetrics,
+  TaskVerificationEvidence,
+  UiCardSubmissionRecord,
   WorkspaceKind,
   WorkspaceRecord,
   WorkspaceStatus,
@@ -105,6 +130,11 @@ export type {
   AgentTraceStepStatus,
   AgentWakeApprovalRecord,
   AgentWorkingStatus,
+  AssetSyncStatus,
+  BrainPlanSummary,
+  CaseLawRecord,
+  CaseLawStatus,
+  ContextOrchestrationSummary,
   DiscoveredLanInvite,
   DiscoveredPeer,
   DismatchTombstone,
@@ -173,18 +203,38 @@ export type {
   RoomWakeRotationReason,
   RoomWorkspaceBinding,
   RoomWorkspaceBindingView,
+  StudioWatchAlert,
+  StudioWatchKind,
+  StudioWatchRecord,
+  StudioWatchStatus,
   TailAgentEvent,
   TailAgentStateSnapshot,
+  TaskChangesResult,
+  TaskCleanupWorktreeResult,
+  TaskDeliveryArtifact,
   TaskDetail,
+  TaskFileChange,
+  TaskFileChangeStatus,
+  TaskLandMode,
+  TaskLandResult,
+  TaskLiveTailLine,
+  TaskLiveTailResult,
+  TaskLiveTailStream,
   TaskMode,
   TaskPlanProgress,
   TaskPlanStep,
   TaskPlanStepStatus,
+  TaskProjectionTelemetry,
   TaskRecord,
   TaskReviewVerdict,
   TaskRevisionAuthorKind,
   TaskRevisionRecord,
+  TaskRuntimeTelemetry,
   TaskStatus,
+  TaskSteerEntry,
+  TaskUsageMetrics,
+  TaskVerificationEvidence,
+  UiCardSubmissionRecord,
   WorkspaceKind,
   WorkspaceRecord,
   WorkspaceStatus,
@@ -634,6 +684,148 @@ export interface TailAgentRpcMap {
   inspectTaskPoolEntry: {
     input: { readonly taskId: string };
     output: TaskInspectResult;
+  };
+  'task.changes': {
+    input: {
+      readonly taskId: string;
+      readonly peerId?: string;
+      readonly maxFileDiffBytes?: number;
+      readonly maxTotalDiffBytes?: number;
+    };
+    output: TaskChangesResult;
+  };
+  'task.continueWithFeedback': {
+    input: {
+      readonly taskId: string;
+      readonly message: string;
+      readonly filePath?: string;
+      readonly lineRef?: string;
+      readonly peerId?: string;
+    };
+    output: {
+      readonly ok: true;
+      readonly taskId: string;
+      readonly mode: 'local_pool' | 'room_task' | 'steered';
+      readonly summary: string;
+    };
+  };
+  'task.land': {
+    input: {
+      readonly taskId: string;
+      readonly mode: TaskLandMode;
+      readonly confirmed: boolean;
+      readonly strategy?: MergeStrategy;
+      readonly baseBranch?: string | null;
+      readonly prTitle?: string;
+      readonly prBody?: string;
+      readonly peerId?: string;
+    };
+    output: TaskLandResult;
+  };
+  'task.cleanupWorktree': {
+    input: {
+      readonly taskId: string;
+      readonly force?: boolean;
+      readonly peerId?: string;
+    };
+    output: TaskCleanupWorktreeResult;
+  };
+  'task.liveTail': {
+    input: {
+      readonly taskId: string;
+      readonly sinceSeq?: number;
+      readonly limit?: number;
+      readonly peerId?: string;
+    };
+    output: TaskLiveTailResult;
+  };
+  'task.steer': {
+    input: {
+      readonly taskId: string;
+      readonly message: string;
+      readonly peerId?: string;
+    };
+    output: {
+      readonly ok: true;
+      readonly steer: TaskSteerEntry;
+      readonly telemetry: TaskRuntimeTelemetry;
+    };
+  };
+  'room.uiCardSubmit': {
+    input: {
+      readonly roomId: string;
+      readonly messageId: string;
+      readonly cardIndex: number;
+      readonly summary: string;
+      readonly payloadJson?: string;
+    };
+    output: UiCardSubmissionRecord;
+  };
+  'assets.syncNow': {
+    input: Record<string, never>;
+    output: AssetSyncStatus;
+  };
+  'caseLaw.record': {
+    input: {
+      readonly scope?: string;
+      readonly trigger: string;
+      readonly wrongMove: string;
+      readonly ruling: string;
+      readonly evidence: string;
+    };
+    output: CaseLawRecord;
+  };
+  'watch.list': {
+    input: Record<string, never>;
+    output: {
+      readonly watches: readonly StudioWatchRecord[];
+      readonly alerts: readonly StudioWatchAlert[];
+    };
+  };
+  'watch.create': {
+    input: {
+      readonly kind: StudioWatchKind;
+      readonly name: string;
+      readonly roomId?: string | null;
+      readonly taskId?: string | null;
+      readonly workDir?: string | null;
+      readonly prRef?: string | null;
+      readonly intervalMs?: number;
+      readonly preset?: 'workspace_hygiene' | null;
+      readonly autoFixPrompt?: string | null;
+      readonly maxAttempts?: number;
+    };
+    output: StudioWatchRecord;
+  };
+  'watch.toggle': {
+    input: { readonly watchId: string; readonly paused?: boolean };
+    output: StudioWatchRecord;
+  };
+  'watch.delete': {
+    input: { readonly watchId: string };
+    output: { readonly ok: true; readonly watchId: string };
+  };
+  'watch.runNow': {
+    input: { readonly watchId: string };
+    output: { readonly watch: StudioWatchRecord; readonly alert?: StudioWatchAlert; readonly digest?: string };
+  };
+  'watch.resolveAlert': {
+    input: { readonly alertId: string };
+    output: { readonly ok: boolean };
+  };
+  'plan.execute': {
+    input: { readonly planId: string; readonly roomId?: string; readonly mode?: LocalTaskRunMode };
+    output: {
+      readonly planId: string;
+      readonly taskId: string;
+      readonly placementOutcome: 'reused_task' | 'created_task' | 'fallback_new_task';
+      readonly reusedSession: boolean;
+      readonly summary: string;
+    };
+  };
+  'plan.cancel': {
+    input: { readonly planId: string; readonly roomId?: string };
+    output: { readonly ok: true; readonly planId: string; readonly status: 'cancelled' };
   };
 }
 

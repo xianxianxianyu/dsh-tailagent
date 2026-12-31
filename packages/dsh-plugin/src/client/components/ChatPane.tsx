@@ -73,7 +73,11 @@ import {
 import { ChainOfThoughtCard } from './ChainOfThoughtCard.tsx';
 import { LocalContextPopover } from './LocalContextPopover.tsx';
 import { MessageBody } from './MessageBody.tsx';
+import { RecordCaseLawPopover, type RecordCaseLawDraft } from './RecordCaseLawPopover.tsx';
 import { SlashCommandPalette, type SlashPaletteHandle } from './SlashCommandPalette.tsx';
+import type { SvgLightboxPayload } from '../markdown/fence-registry.ts';
+import { HtmlAttachmentCard } from '../markdown/HtmlAttachmentCard.tsx';
+import { isHtmlAttachment } from '../markdown/sandbox-artifact.ts';
 
 interface ChatPaneProps {
   readonly snapshot: TailAgentStateSnapshot | null;
@@ -89,7 +93,10 @@ interface ChatPaneProps {
   readonly playbookDetailByName: Readonly<Record<string, PlaybookDetail>>;
   readonly playbookUsage: Readonly<Record<string, number>>;
   readonly isGuest: boolean;
+  readonly defaultCaseLawScope?: string;
   readonly insertMentionRequest: { readonly handle: string; readonly seq: number } | null;
+  readonly insertDraftTextRequest?: { readonly text: string; readonly nonce: number } | null;
+  readonly jumpToMessageRequest?: { readonly roomId: string; readonly seq: number; readonly nonce: number } | null;
   readonly t: (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
   readonly onLoadPlaybookDetail: (name: string) => Promise<PlaybookDetail>;
   readonly onRecordPlaybookUsage: (name: string) => void;
@@ -111,6 +118,19 @@ interface ChatPaneProps {
   readonly onDenyAgentWake: (approvalId: string) => Promise<void>;
   readonly onCopied: () => void;
   readonly onSendMessage: (roomId: string, content: string, attachments?: readonly RoomAttachment[]) => Promise<void>;
+  readonly onSubmitUiCard?: (input: {
+    readonly roomId: string;
+    readonly messageId: string;
+    readonly cardIndex: number;
+    readonly summary: string;
+    readonly payloadJson?: string;
+  }) => Promise<unknown>;
+  readonly onDirectPlanAction?: (input: {
+    readonly action: 'execute' | 'cancel';
+    readonly planId: string;
+    readonly roomId: string;
+  }) => Promise<{ readonly summary: string }>;
+  readonly onRecordCaseLaw?: (draft: RecordCaseLawDraft) => Promise<void>;
   readonly onResetContext: (roomId: string) => Promise<void>;
   readonly onForkToLocal: (roomId: string) => Promise<void>;
   readonly onStopAgentTurn: (roomId: string, agentMemberId: string, agentHandle: string) => Promise<void>;
@@ -366,7 +386,10 @@ export function ChatPane({
   playbookDetailByName,
   playbookUsage,
   isGuest,
+  defaultCaseLawScope = 'global',
   insertMentionRequest,
+  insertDraftTextRequest,
+  jumpToMessageRequest,
   t,
   onLoadPlaybookDetail,
   onRecordPlaybookUsage,
@@ -382,6 +405,9 @@ export function ChatPane({
   onDenyAgentWake,
   onCopied,
   onSendMessage,
+  onSubmitUiCard,
+  onDirectPlanAction,
+  onRecordCaseLaw,
   onResetContext,
   onForkToLocal,
   onStopAgentTurn,
@@ -399,7 +425,38 @@ export function ChatPane({
   const [pendingAttachments, setPendingAttachments] = useState<readonly PendingAttachment[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
   const [lightbox, setLightbox] = useState<{ readonly attachment: RoomAttachment; readonly url: string } | null>(null);
+  const [svgLightbox, setSvgLightbox] = useState<SvgLightboxPayload | null>(null);
+  const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
+  const [caseLawTargetMsgId, setCaseLawTargetMsgId] = useState<string | null>(null);
   const uiLocale: 'zh' | 'en' = t('pb.badgeReadOnly') === 'main 只读' ? 'zh' : 'en';
+
+  useEffect(() => {
+    if (!insertDraftTextRequest?.text) return;
+    setDraft((prev) => {
+      const prefix = prev.trim() ? `${prev.trimEnd()} ` : '';
+      return `${prefix}${insertDraftTextRequest.text}`;
+    });
+    window.requestAnimationFrame(() => textareaRef.current?.focus());
+  }, [insertDraftTextRequest?.nonce, insertDraftTextRequest?.text]);
+
+  useEffect(() => {
+    if (!jumpToMessageRequest || !room || jumpToMessageRequest.roomId !== room.roomId) return;
+    const seq = jumpToMessageRequest.seq;
+    setHighlightedSeq(seq);
+    const raf = window.requestAnimationFrame(() => {
+      const targetEl = feedRef.current?.querySelector(`[data-testid="ta-msg-${seq}"]`);
+      if (targetEl instanceof HTMLElement) {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+    const timer = window.setTimeout(() => {
+      setHighlightedSeq((prev) => (prev === seq ? null : prev));
+    }, 2400);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [jumpToMessageRequest, room?.roomId, messages.length]);
 
   const feedRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -424,16 +481,17 @@ export function ChatPane({
   }, []);
 
   useEffect(() => {
-    if (!lightbox) return;
+    if (!lightbox && !svgLightbox) return;
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         setLightbox(null);
+        setSvgLightbox(null);
       }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [lightbox]);
+  }, [lightbox, svgLightbox]);
 
   const isClosed = Boolean(room && room.closedAt !== null);
 
@@ -702,6 +760,7 @@ export function ChatPane({
     setSlashForceOpen(false);
     setSlashDismissedKey(null);
     setLightbox(null);
+    setSvgLightbox(null);
     setIsDragOver(false);
     dragDepthRef.current = 0;
     setPendingAttachments((prev) => {
@@ -817,6 +876,31 @@ export function ChatPane({
   const isSelfGuestInRoom = Boolean(
     room && snapshot && room.members.some((m) => m.peerId === snapshot.self.peerId && m.isGuest),
   );
+  const handleSendCardReply = useCallback(
+    async (replyContent: string) => {
+      if (!room || isClosed) return;
+      await onSendMessage(room.roomId, replyContent);
+      stickBottomRef.current = true;
+    },
+    [room, isClosed, onSendMessage],
+  );
+
+  const isMessageSameAccountSender = useCallback(
+    (msg: RoomMessage, member: RoomMember | undefined): boolean => {
+      if (member?.isGuest) return false;
+      if (!snapshot) return true;
+      const senderPeer = msg.senderDevicePeerId ?? msg.senderPeerId;
+      if (senderPeer === snapshot.self.peerId || msg.senderPeerId === snapshot.self.peerId) {
+        return true;
+      }
+      const peer = snapshot.peers.find(
+        (p) => p.peerId === senderPeer || p.peerId === msg.senderPeerId,
+      );
+      return Boolean(peer && peer.sameAccount);
+    },
+    [snapshot],
+  );
+
   const isSameAccountWithAgent = useCallback(
     (agentPeerId: string): boolean => {
       if (!snapshot) return false;
@@ -989,7 +1073,39 @@ export function ChatPane({
             {t('sidebar.createRoom')}
           </Button>
         </div>
-      </main>
+        {svgLightbox && (
+        <div
+          className="ta-lightbox-backdrop"
+          data-testid="ta-svg-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={svgLightbox.title}
+          onClick={() => setSvgLightbox(null)}
+        >
+          <div className="ta-lightbox-card ta-svg-lightbox-card" onClick={(e) => e.stopPropagation()}>
+            <div
+              className="ta-svg-lightbox-stage"
+              dangerouslySetInnerHTML={{ __html: svgLightbox.svgMarkup }}
+            />
+            <div className="ta-lightbox-bar">
+              <div className="ta-lightbox-meta">
+                <span className="ta-lightbox-name">{svgLightbox.title}</span>
+              </div>
+              <div className="ta-lightbox-actions">
+                <button
+                  type="button"
+                  className="ta-icon-btn"
+                  aria-label={t('lightbox.close')}
+                  onClick={() => setSvgLightbox(null)}
+                >
+                  <IconCloseOutlineRegular size={15} />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </main>
     );
   }
 
@@ -1203,12 +1319,13 @@ export function ChatPane({
                 const isMultiDeviceHuman = !isAgent && Boolean(member && (member.devicePeerIds?.length ?? 0) > 1);
                 const showAgentHopAlert = isAgent && msg.hop >= Math.max(1, msg.maxHops - 1);
                 const msgAttachments = msg.attachments ?? [];
+                const sameAccountSender = isMessageSameAccountSender(msg, member);
 
                 return (
                   <article
                     key={msg.messageId}
                     data-testid={`ta-msg-${msg.seq}`}
-                    className={`ta-msg-row${grouped ? '' : ' ta-group-start'}${isAgent ? ' ta-kind-agent' : ''}`}
+                    className={`ta-msg-row${grouped ? '' : ' ta-group-start'}${isAgent ? ' ta-kind-agent' : ''}${highlightedSeq === msg.seq ? ' ta-msg-highlighted' : ''}`}
                   >
                     <div className="ta-msg-gutter">
                       {grouped ? (
@@ -1241,6 +1358,18 @@ export function ChatPane({
                               {formatTemplate(t('msg.hopBadge'), { hop: msg.hop, max: msg.maxHops })}
                             </Tag>
                           )}
+                          {!isGuest && onRecordCaseLaw && msg.content.trim().length > 0 && (
+                            <button
+                              type="button"
+                              className="ta-msg-caselaw-btn"
+                              data-testid={`ta-msg-caselaw-btn-${msg.seq}`}
+                              onClick={() =>
+                                setCaseLawTargetMsgId((prev) => (prev === msg.messageId ? null : msg.messageId))
+                              }
+                            >
+                              {t('caseLaw.recordAction')}
+                            </button>
+                          )}
                         </div>
                       )}
                       {isAgent && msg.trace && msg.trace.steps.length > 0 && (
@@ -1254,11 +1383,47 @@ export function ChatPane({
                       {msg.content.trim().length > 0 && (
                         <MessageBody
                           content={msg.content}
+                          messageId={msg.messageId}
+                          roomId={room.roomId}
+                          senderHandle={effectiveHandle}
+                          isSameAccountSender={sameAccountSender}
                           members={room.members}
+                          uiCardSubmissions={snapshot?.uiCardSubmissionsByRoom?.[room.roomId] ?? []}
                           markdownLabels={markdownLabels}
+                          t={t}
                           onMentionClick={insertMentionToken}
+                          {...(!isClosed ? { onSendReply: handleSendCardReply } : {})}
+                          {...(!isClosed && onSubmitUiCard ? { onSubmitUiCard } : {})}
+                          {...(!isClosed && onDirectPlanAction ? { onDirectPlanAction } : {})}
+                          onCopied={onCopied}
+                          onOpenSvgLightbox={setSvgLightbox}
                         />
                       )}
+                      {caseLawTargetMsgId === msg.messageId && onRecordCaseLaw && (() => {
+                        const prevHuman = messages
+                          .slice(0, idx)
+                          .reverse()
+                          .find((m) => m.senderKind === 'human');
+                        const prevClean = prevHuman?.content.replace(/```[\s\S]*?```/g, '').replace(/\s+/g, ' ').trim() ?? '';
+                        const msgClean = msg.content.replace(/```[\s\S]*?```/g, '').replace(/\s+/g, ' ').trim();
+                        return (
+                          <RecordCaseLawPopover
+                            initialDraft={{
+                              scope: defaultCaseLawScope,
+                              trigger: (prevClean || msgClean).slice(0, 120) || `#${msg.seq}`,
+                              wrongMove: t('caseLaw.defaultWrongMove'),
+                              ruling: msgClean.slice(0, 160) || t('caseLaw.defaultWrongMove'),
+                              evidence: `room:${room.roomId}#${msg.seq} (@${effectiveHandle})`,
+                            }}
+                            t={t}
+                            onCancel={() => setCaseLawTargetMsgId(null)}
+                            onSubmit={async (draft) => {
+                              await onRecordCaseLaw(draft);
+                              setCaseLawTargetMsgId(null);
+                            }}
+                          />
+                        );
+                      })()}
                       {msgAttachments.length > 0 && (
                         <div className="ta-msg-attachments" data-testid={`ta-msg-attachments-${msg.seq}`}>
                           {msgAttachments.map((att) => {
@@ -1321,6 +1486,28 @@ export function ChatPane({
                                   mediaUrl={mediaUrl}
                                   dlUrl={dlUrl}
                                   downloadLabel={t('msg.downloadFile')}
+                                />
+                              );
+                            }
+
+                            if (isHtmlAttachment(att)) {
+                              return (
+                                <HtmlAttachmentCard
+                                  key={att.attachmentId}
+                                  att={att}
+                                  mediaUrl={mediaUrl}
+                                  dlUrl={dlUrl}
+                                  isSameAccountSender={sameAccountSender}
+                                  markdownLabels={markdownLabels}
+                                  t={t}
+                                  onCopied={onCopied}
+                                  fallback={
+                                    <FileAttachmentFallbackCard
+                                      att={att}
+                                      dlUrl={dlUrl}
+                                      downloadLabel={t('msg.downloadFile')}
+                                    />
+                                  }
                                 />
                               );
                             }
@@ -1685,6 +1872,38 @@ export function ChatPane({
                   data-testid="ta-lightbox-close"
                   aria-label={t('lightbox.close')}
                   onClick={() => setLightbox(null)}
+                >
+                  <IconCloseOutlineRegular size={15} />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {svgLightbox && (
+        <div
+          className="ta-lightbox-backdrop"
+          data-testid="ta-svg-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={svgLightbox.title}
+          onClick={() => setSvgLightbox(null)}
+        >
+          <div className="ta-lightbox-card ta-svg-lightbox-card" onClick={(e) => e.stopPropagation()}>
+            <div
+              className="ta-svg-lightbox-stage"
+              dangerouslySetInnerHTML={{ __html: svgLightbox.svgMarkup }}
+            />
+            <div className="ta-lightbox-bar">
+              <div className="ta-lightbox-meta">
+                <span className="ta-lightbox-name">{svgLightbox.title}</span>
+              </div>
+              <div className="ta-lightbox-actions">
+                <button
+                  type="button"
+                  className="ta-icon-btn"
+                  aria-label={t('lightbox.close')}
+                  onClick={() => setSvgLightbox(null)}
                 >
                   <IconCloseOutlineRegular size={15} />
                 </button>

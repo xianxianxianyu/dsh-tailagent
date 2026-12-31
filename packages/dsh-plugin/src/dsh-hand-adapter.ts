@@ -4,7 +4,12 @@ import { installModelSelection, type AgentHandle, type AgentSetup } from '@deeps
 import { brandString } from '@deepseek-ai/dsh-brand';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { SessionId } from '@deepseek-ai/dsh-session';
-import type { DshHandExecutor } from '@tailagent/core';
+import {
+  buildHandToolDenyList,
+  isHandToolAllowed,
+  type AgyTokenUsage,
+  type DshHandExecutor,
+} from '@tailagent/core';
 import { classifySessionResumeError } from './session-errors.ts';
 
 const HAND_SESSION_PREFIX = 'tailagent-hand-';
@@ -44,13 +49,79 @@ export function createCordisDshHandExecutor(agentCtx: Context): DshHandExecutor 
         } catch {
           // Optional helper under lightweight test mocks.
         }
-        const tools = subCtx.get('tools');
-        if (request.readOnly && tools && typeof tools.restrict === 'function') {
-          tools.restrict({
-            deny: ['write_file', 'edit_file', 'delete_file', 'run_command', 'bash', 'pwsh', 'tailagent_room_send', 'ask_user_question'],
-          });
-        } else if (tools && typeof tools.restrict === 'function') {
-          tools.restrict({ deny: ['tailagent_room_send', 'ask_user_question'] });
+        const tools = subCtx.get('tools') as
+          | {
+              getAll?: () => readonly { readonly name: string }[];
+              setRoot?: (registry: {
+                register: (def: { readonly name: string }) => () => void;
+                include: (source: {
+                  get: (name: string, scope?: unknown) => unknown;
+                  getAll: (scope?: unknown) => readonly { readonly name: string }[];
+                }) => () => void;
+                get: (name: string, scope?: unknown) => unknown;
+                getAll: (scope?: unknown) => readonly { readonly name: string }[];
+              }) => (() => void) | void;
+              restrict?: (filter: { readonly deny?: readonly string[] }) => (() => void) | void;
+              guard?: (
+                fn: (exec: { readonly name?: string; readonly tool?: { readonly name?: string } }) => { readonly reason: string } | string | undefined,
+              ) => (() => void) | void;
+            }
+          | undefined;
+        const isReadOnly = Boolean(request.readOnly);
+        if (tools) {
+          if (typeof tools.setRoot === 'function') {
+            try {
+              let upstream: {
+                get: (name: string, scope?: unknown) => unknown;
+                getAll: (scope?: unknown) => readonly { readonly name: string }[];
+              } | undefined;
+              tools.setRoot({
+                register: () => () => {},
+                include: (source) => {
+                  upstream = source;
+                  return () => {
+                    if (upstream === source) upstream = undefined;
+                  };
+                },
+                get: (name, scope) => (isHandToolAllowed(name, isReadOnly) ? upstream?.get(name, scope) : undefined),
+                getAll: (scope) => (upstream ? upstream.getAll(scope).filter((t) => isHandToolAllowed(t.name, isReadOnly)) : []),
+              });
+            } catch {
+              // Fall through to restrict() + guard() if a root is already installed on this scope.
+            }
+          }
+          let inheritedNames: string[] | undefined;
+          if (typeof tools.getAll === 'function') {
+            try {
+              inheritedNames = tools.getAll().map((t) => t.name);
+            } catch {
+              inheritedNames = undefined;
+            }
+          }
+          if (typeof tools.restrict === 'function') {
+            const fullDeny = buildHandToolDenyList(isReadOnly, inheritedNames);
+            const effectiveDeny = inheritedNames
+              ? fullDeny.filter((name) => inheritedNames!.includes(name))
+              : fullDeny;
+            if (effectiveDeny.length > 0) {
+              tools.restrict({ deny: [...effectiveDeny] });
+            }
+          }
+          if (typeof tools.guard === 'function') {
+            tools.guard((exec) => {
+              const toolName = typeof exec.name === 'string'
+                ? exec.name
+                : (typeof exec.tool?.name === 'string' ? exec.tool.name : '');
+              if (!isHandToolAllowed(toolName, isReadOnly)) {
+                return {
+                  reason: isReadOnly
+                    ? `Layer 0 Hand Read-Only Policy: "${toolName}" is blocked in hand-ro sessions.`
+                    : `Layer 0 Hand Write Policy: "${toolName}" is blocked in hand-rw sessions (no admin/planning/room tools).`,
+                };
+              }
+              return undefined;
+            });
+          }
         }
       };
 
@@ -98,6 +169,33 @@ export function createCordisDshHandExecutor(agentCtx: Context): DshHandExecutor 
       let aborted = false;
       let toolStepIdx = 0;
       const activeToolNames = new Map<string, string>();
+      let accInputTokens = 0;
+      let accOutputTokens = 0;
+      let accThinkingTokens = 0;
+      let accCacheReadTokens = 0;
+      const extractUsageFromRecord = (raw: unknown): AgyTokenUsage | null => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+        const r = raw as Record<string, unknown>;
+        const readNum = (...keys: string[]): number => {
+          for (const k of keys) {
+            const v = r[k];
+            if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return Math.floor(v);
+          }
+          return 0;
+        };
+        const inputTokens = readNum('inputTokens', 'input_tokens', 'promptTokens', 'prompt_tokens');
+        const outputTokens = readNum('outputTokens', 'output_tokens', 'completionTokens', 'completion_tokens');
+        const thinkingTokens = readNum('thinkingTokens', 'thinking_tokens', 'reasoningTokens', 'reasoning_tokens');
+        const cacheReadTokens = readNum('cacheReadTokens', 'cache_read_tokens', 'cachedTokens', 'cached_tokens', 'cacheReadInputTokens');
+        if (inputTokens === 0 && outputTokens === 0 && thinkingTokens === 0 && cacheReadTokens === 0) return null;
+        return {
+          inputTokens,
+          outputTokens,
+          thinkingTokens,
+          cacheReadTokens,
+          totalTokens: readNum('totalTokens', 'total_tokens') || (inputTokens + outputTokens + thinkingTokens + cacheReadTokens),
+        };
+      };
       const summarizeToolArgs = (rawArgs: unknown): string | undefined => {
         if (typeof rawArgs === 'string') {
           const clean = rawArgs.replace(/\s+/g, ' ').trim();
@@ -200,6 +298,15 @@ export function createCordisDshHandExecutor(agentCtx: Context): DshHandExecutor 
               return;
             }
             if (event.type === 'assistant/message') {
+              const msgObj = event.data.message as unknown as Record<string, unknown>;
+              const usage = extractUsageFromRecord(msgObj.usage ?? (event.data as unknown as Record<string, unknown>).usage);
+              if (usage) {
+                accInputTokens += usage.inputTokens;
+                accOutputTokens += usage.outputTokens;
+                accThinkingTokens += usage.thinkingTokens;
+                accCacheReadTokens += usage.cacheReadTokens;
+                request.onEvent({ kind: 'thinking', usage });
+              }
               const txt = extractText(event.data.message.content).trim();
               if (txt) {
                 replyText = txt;
@@ -208,6 +315,13 @@ export function createCordisDshHandExecutor(agentCtx: Context): DshHandExecutor 
               return;
             }
             if (event.type === 'turn/end') {
+              const turnUsage = extractUsageFromRecord((event.data as unknown as Record<string, unknown>).usage);
+              if (turnUsage) {
+                accInputTokens = Math.max(accInputTokens, turnUsage.inputTokens);
+                accOutputTokens = Math.max(accOutputTokens, turnUsage.outputTokens);
+                accThinkingTokens = Math.max(accThinkingTokens, turnUsage.thinkingTokens);
+                accCacheReadTokens = Math.max(accCacheReadTokens, turnUsage.cacheReadTokens);
+              }
               if (event.data.reason.kind === 'error') {
                 finish(new Error(event.data.reason.error?.message || 'DSH Hand model error'));
                 return;
@@ -235,17 +349,29 @@ export function createCordisDshHandExecutor(agentCtx: Context): DshHandExecutor 
         if (aborted) {
           return { status: 'stopped', externalConvId: convId, replyText };
         }
+        const totalUsage: AgyTokenUsage | undefined =
+          accInputTokens + accOutputTokens + accThinkingTokens + accCacheReadTokens > 0
+            ? {
+                inputTokens: accInputTokens,
+                outputTokens: accOutputTokens,
+                thinkingTokens: accThinkingTokens,
+                cacheReadTokens: accCacheReadTokens,
+                totalTokens: accInputTokens + accOutputTokens + accThinkingTokens + accCacheReadTokens,
+              }
+            : undefined;
         request.onEvent({
           kind: 'result',
           status: 'SUCCESS',
           response: replyText,
           numTurns: 1,
+          ...(totalUsage ? { usage: totalUsage } : {}),
         });
         return {
           status: 'completed',
           externalConvId: convId,
           replyText,
           numTurns: 1,
+          ...(totalUsage ? { usage: totalUsage } : {}),
         };
       } catch (err) {
         if (aborted) {

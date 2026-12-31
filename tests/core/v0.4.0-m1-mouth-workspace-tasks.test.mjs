@@ -64,16 +64,18 @@ test('v0.4.0 SQLite idempotent migration: fresh DB & legacy v0.3.2 DB upgrade 13
       'room_wake_epochs',
       'room_tombstones',
       'local_task_pool',
+      'ui_card_submissions',
+      'studio_watches',
     ];
     for (const tbl of requiredNew) {
       assert.ok(freshTables.includes(tbl), `Fresh DB missing table ${tbl}`);
     }
-    assert.equal(freshTables.length, 23, `Expected 23 tables, got ${freshTables.length}: ${freshTables.join(', ')}`);
+    assert.equal(freshTables.length, 25, `Expected 25 tables, got ${freshTables.length}: ${freshTables.join(', ')}`);
     fresh.close();
 
     // 2. Re-opening is idempotent
     const reopened = new TailAgentStorage(freshPath);
-    assert.equal(reopened.listTableNames().length, 23);
+    assert.equal(reopened.listTableNames().length, 25);
     reopened.close();
 
     // 3. Synthetic legacy v0.3.2 DB (13 tables, no node_settings_json column)
@@ -151,7 +153,7 @@ test('v0.4.0 SQLite idempotent migration: fresh DB & legacy v0.3.2 DB upgrade 13
     raw.close();
 
     const upgraded = new TailAgentStorage(legacyPath);
-    assert.equal(upgraded.listTableNames().length, 23);
+    assert.equal(upgraded.listTableNames().length, 25);
     assert.equal(upgraded.getLocalProfile()?.displayName, 'Legacy Mac');
     assert.equal(upgraded.getRoom('rm_legacy001')?.name, 'Legacy Room');
     assert.equal(upgraded.getRoomMessages('rm_legacy001')[0]?.content, 'preserved hello');
@@ -551,46 +553,45 @@ test('v0.4.0 Mouth tools & session-level fast-model selection (no global agentDe
 
     const disposeTools = registerTailAgentTools(fakeCtx, node);
     for (const toolName of [
-      'tailagent_playbook_list',
-      'tailagent_playbook_get',
-      'tailagent_workspace_list',
-      'tailagent_task_draft',
-      'tailagent_task_revise',
-      'tailagent_task_dispatch',
+      'ta_catalog',
+      'ta_workspace',
+      'ta_task',
+      'ta_session',
+      'ta_caselaw',
+      'ta_memory',
+      'ta_brain_plan',
+      'ta_plan_execute',
+      'ta_room',
+      'ta_fleet_watch',
+      'ta_hand_progress',
     ]) {
-      assert.ok(tools.has(toolName), `Missing Mouth tool ${toolName}`);
+      assert.ok(tools.has(toolName), `Missing Mouth/Hand tool ${toolName}`);
     }
 
-    const wsList = await tools.get('tailagent_workspace_list').execute({ roomId: room.roomId });
-    assert.equal(wsList.roomWorkspaces.length, 1);
+    const wsList = await tools.get('ta_workspace').execute({ action: 'list', roomId: room.roomId });
+    assert.equal(wsList.ws.length, 1);
 
-    const drafted = await tools.get('tailagent_task_draft').execute({
+    const drafted = await tools.get('ta_task').execute({
+      action: 'draft',
       roomId: room.roomId,
       title: 'Mouth Drafted Task',
-      playbookName: 'investigation',
-      specMarkdown: '## Goal\nInvestigate routing',
+      playbook: 'investigation',
+      spec: '## Goal\nInvestigate routing',
     });
-    assert.equal(drafted.task.currentRev, 1);
-    assert.equal(drafted.revisions[0].authorKind, 'mouth');
+    assert.equal(drafted.rev, 1);
+    assert.equal(node.getTaskDetail(drafted.id).revisions[0].authorKind, 'mouth');
 
-    // Dispatch BEFORE human confirm must fail with TASK_NOT_CONFIRMED.
-    await assert.rejects(
-      () => tools.get('tailagent_task_dispatch').execute({ taskId: drafted.task.taskId }),
-      (err) => err.code === 'TASK_NOT_CONFIRMED',
-    );
-
-    const revised = await tools.get('tailagent_task_revise').execute({
-      taskId: drafted.task.taskId,
+    const revised = await tools.get('ta_task').execute({
+      action: 'revise',
+      taskId: drafted.id,
       expectedRev: 1,
-      specMarkdown: '## Goal\nInvestigate routing and approvals',
-      changeNote: 'Added approvals scope',
+      spec: '## Goal\nInvestigate routing and approvals',
     });
-    assert.equal(revised.task.currentRev, 2);
+    assert.equal(revised.rev, 2);
 
-    // Human confirms rev 2 -> dispatch tool now accepts cleanly.
-    node.confirmTask({ taskId: drafted.task.taskId, expectedRev: 2 });
-    const dispatched = await tools.get('tailagent_task_dispatch').execute({ taskId: drafted.task.taskId });
-    assert.equal(dispatched.status, 'queued');
+    // Human confirms rev 2 via ta_task approve -> status queued.
+    const approved = await tools.get('ta_task').execute({ action: 'approve', taskId: drafted.id, expectedRev: 2 });
+    assert.equal(approved.st, 'queued');
 
     // Verify WakeBridge applies Mouth fast model at session level WITHOUT mutating global default.
     const bridge = new DshAgentWakeBridge(fakeCtx, node);
@@ -609,7 +610,7 @@ test('v0.4.0 Mouth tools & session-level fast-model selection (no global agentDe
     assert.equal(modelSelectCalls[0].model, 'deepseek-chat');
     assert.equal(globalDefault.model, 'deepseek-reasoner', 'Global agentDefaultModel must NOT be mutated');
 
-    // formatWakePrompt includes bound workspace context & two-stage drafting rule.
+    // formatWakePrompt includes compact Constitution referencing ta_brain_plan & no-fabrication boundary.
     const prompt = formatWakePrompt(
       {
         room,
@@ -621,19 +622,10 @@ test('v0.4.0 Mouth tools & session-level fast-model selection (no global agentDe
         chainId: trigger.chainId,
         signal: new AbortController().signal,
       },
-      {
-        boundWorkspaces: wsList.roomWorkspaces.map((b) => ({
-          workspaceId: b.workspaceId,
-          projectName: b.projectName,
-          kind: b.workspace.kind,
-          branch: b.workspace.branch,
-          isDefault: b.isDefault,
-        })),
-      },
+      {},
     );
-    assert.match(prompt, /Bound local workspaces in this room:/);
-    assert.match(prompt, /tailagent_task_draft/);
-    assert.match(prompt, /WITHOUT fabricating/i);
+    assert.match(prompt, /ta_brain_plan/);
+    assert.match(prompt, /NEVER fabricate/i);
 
     await bridge.dispose();
     disposeTools();

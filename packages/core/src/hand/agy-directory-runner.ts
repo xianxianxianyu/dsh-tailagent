@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import { isRecord, type HandSessionId } from '../types.ts';
 import {
   buildAgyPrintArgs,
+  formatAgyStreamInputMessage,
   isPermissionDeniedError,
   parseAgyWireLine,
   resolveAgyCandidateBins,
@@ -163,14 +164,15 @@ export class AgyDirectoryRunner implements HandRunner {
       ...(spec.externalConvId ? { externalConvId: spec.externalConvId } : {}),
       ...(spec.jsonSchema ? { jsonSchema: spec.jsonSchema } : {}),
       ...(spec.timeoutSeconds !== undefined ? { timeoutSeconds: spec.timeoutSeconds } : {}),
-      prompt: spec.prompt,
+      ...(spec.addDirs ? { addDirs: spec.addDirs } : {}),
     });
 
     const cwd = safeRealpath(spec.workspacePath);
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ...this.baseEnv,
-      TERM: (this.baseEnv?.TERM ?? process.env.TERM)?.trim() || 'xterm-256color',
+      ...spec.env,
+      TERM: (spec.env?.TERM ?? this.baseEnv?.TERM ?? process.env.TERM)?.trim() || 'xterm-256color',
     };
 
     const candidates = this.getCandidateBins();
@@ -219,8 +221,14 @@ export class AgyDirectoryRunner implements HandRunner {
         child = spawn(bin, [...args], {
           cwd,
           env,
-          stdio: ['ignore', 'pipe', 'pipe'],
+          stdio: ['pipe', 'pipe', 'pipe'],
         });
+        if (child.stdin) {
+          child.stdin.on('error', () => {
+            // Ignore EPIPE if child exits before consuming stdin.
+          });
+          child.stdin.end(formatAgyStreamInputMessage(spec.prompt), 'utf8');
+        }
       } catch (err) {
         if (isEnoent(err)) {
           resolveAttempt({ retryNextCandidate: true, spawnError: err });

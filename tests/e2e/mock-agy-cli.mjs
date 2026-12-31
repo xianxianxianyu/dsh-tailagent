@@ -1,10 +1,25 @@
 #!/usr/bin/env node
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const args = process.argv.slice(2);
 const printArg = args.find((a) => a.startsWith('--print=')) ?? '';
-const prompt = printArg.slice('--print='.length);
+let prompt = printArg.slice('--print='.length);
+if (!prompt && args.includes('--input-format')) {
+  try {
+    const rawStdin = readFileSync(0, 'utf8').trim();
+    for (const line of rawStdin.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const parsed = JSON.parse(line);
+      if (parsed && parsed.event === 'user' && typeof parsed.message?.content === 'string') {
+        prompt = parsed.message.content;
+        break;
+      }
+    }
+  } catch {
+    prompt = '';
+  }
+}
 const hasJsonSchema = args.includes('--json-schema');
 const resumeIdx = args.indexOf('--resume');
 const resumedConvId = resumeIdx !== -1 ? args[resumeIdx + 1] : null;

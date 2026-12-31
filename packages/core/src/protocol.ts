@@ -1,3 +1,4 @@
+import { buildTaskUsageMetrics, type TaskProjectionTelemetry } from './task-telemetry.ts';
 import { sanitizeTaskPlanSteps } from './plan-progress.ts';
 import {
   containsAbsoluteFsPath,
@@ -69,6 +70,7 @@ import {
   type TaskPoolProjection,
   type TaskReviewVerdict,
   type TaskStatus,
+  type UiCardSubmissionRecord,
   type WorkspaceKind,
   type WorkspaceStatus,
 } from './types.ts';
@@ -181,6 +183,43 @@ export function parseStealthHelloInfo(raw: unknown): StealthHelloInfo | undefine
     ...(pluginVersion !== undefined ? { pluginVersion } : {}),
     lanInviteOpen: raw.lanInviteOpen,
     ...(invites !== undefined ? { invites } : {}),
+  };
+}
+
+export function parseUiCardSubmissionRecord(raw: unknown): UiCardSubmissionRecord | undefined {
+  if (!isRecord(raw)) return undefined;
+  const roomId = raw.roomId;
+  const cardKey = readString(raw, 'cardKey');
+  const messageId = raw.messageId;
+  const cardIndex = readNumber(raw, 'cardIndex');
+  const submittedByPeerId = raw.submittedByPeerId;
+  const submittedByName = readString(raw, 'submittedByName');
+  const submittedAt = readNumber(raw, 'submittedAt');
+  const summary = readString(raw, 'summary');
+  const payloadJson = readString(raw, 'payloadJson') ?? '{}';
+  if (
+    !isRoomId(roomId) ||
+    !cardKey ||
+    !isMessageId(messageId) ||
+    cardIndex === undefined ||
+    cardIndex < 0 ||
+    !isPeerId(submittedByPeerId) ||
+    !submittedByName ||
+    submittedAt === undefined ||
+    summary === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    roomId,
+    cardKey: cardKey.slice(0, 128),
+    messageId,
+    cardIndex: Math.floor(cardIndex),
+    submittedByPeerId,
+    submittedByName: submittedByName.slice(0, 80),
+    submittedAt: Math.round(submittedAt),
+    summary: summary.slice(0, 400),
+    payloadJson: payloadJson.slice(0, 8192),
   };
 }
 
@@ -878,6 +917,9 @@ export const KNOWN_WS_FRAME_TYPES = new Set<string>([
   'room.agent_stop',
   'room.agent_approval_decide',
   'room.control_ack',
+  'ui_card.submitted',
+  'board.closed',
+  'task.projection',
   'task.dispatch',
   'task.dispatch_ack',
   'task.event',
@@ -914,7 +956,13 @@ export type WsFrame =
   | { readonly type: 'ping'; readonly ts: number }
   | { readonly type: 'pong'; readonly ts: number }
   | { readonly type: 'peer.dismatched'; readonly peerId: PeerId; readonly reason: string }
-  | { readonly type: 'room.sync'; readonly room: Room; readonly messages: readonly RoomMessage[] }
+  | {
+      readonly type: 'room.sync';
+      readonly room: Room;
+      readonly messages: readonly RoomMessage[];
+      readonly uiCardSubmissions?: readonly UiCardSubmissionRecord[];
+    }
+  | { readonly type: 'ui_card.submitted'; readonly submission: UiCardSubmissionRecord }
   | { readonly type: 'room.message'; readonly message: RoomMessage }
   | {
       readonly type: 'room.send';
@@ -1413,7 +1461,24 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
         if (!parsed) return undefined;
         messages.push(parsed);
       }
-      return { type: 'room.sync', room, messages };
+      let uiCardSubmissions: UiCardSubmissionRecord[] | undefined;
+      if (Array.isArray(raw.uiCardSubmissions)) {
+        uiCardSubmissions = [];
+        for (const item of raw.uiCardSubmissions) {
+          const parsed = parseUiCardSubmissionRecord(item);
+          if (parsed) uiCardSubmissions.push(parsed);
+        }
+      }
+      return {
+        type: 'room.sync',
+        room,
+        messages,
+        ...(uiCardSubmissions !== undefined ? { uiCardSubmissions } : {}),
+      };
+    }
+    case 'ui_card.submitted': {
+      const submission = parseUiCardSubmissionRecord(raw.submission);
+      return submission ? { type: 'ui_card.submitted', submission } : undefined;
     }
     case 'room.message': {
       const message = parseRoomMessage(raw.message);
@@ -1857,6 +1922,34 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
         boardRoomIds.push(bid);
       }
       const planSteps = Array.isArray(p.planSteps) ? sanitizeTaskPlanSteps(p.planSteps) : [];
+      let telemetry: TaskProjectionTelemetry | undefined;
+      if (isRecord(p.telemetry)) {
+        const t = p.telemetry;
+        const startedAt = readNumber(t, 'startedAt');
+        const lastActivityAt = readNumber(t, 'lastActivityAt');
+        const elapsedMs = readNumber(t, 'elapsedMs');
+        const isStale = typeof t.isStale === 'boolean' ? t.isStale : false;
+        const currentActivity = t.currentActivity === null ? null : (readString(t, 'currentActivity') ?? null);
+        const model = t.model === null ? null : (readString(t, 'model') ?? null);
+        if (startedAt !== undefined && lastActivityAt !== undefined && elapsedMs !== undefined) {
+          const rawUsage = isRecord(t.usage) ? t.usage : {};
+          telemetry = {
+            currentActivity: currentActivity ? currentActivity.slice(0, 120) : null,
+            startedAt: Math.round(startedAt),
+            lastActivityAt: Math.round(lastActivityAt),
+            elapsedMs: Math.max(0, Math.round(elapsedMs)),
+            isStale,
+            model: model ? model.slice(0, 80) : null,
+            usage: buildTaskUsageMetrics({
+              inputTokens: readNumber(rawUsage, 'inputTokens') ?? 0,
+              outputTokens: readNumber(rawUsage, 'outputTokens') ?? 0,
+              thinkingTokens: readNumber(rawUsage, 'thinkingTokens') ?? 0,
+              cacheReadTokens: readNumber(rawUsage, 'cacheReadTokens') ?? 0,
+              totalTokens: readNumber(rawUsage, 'totalTokens') ?? 0,
+            }),
+          };
+        }
+      }
       return {
         type: 'task.projection',
         projection: {
@@ -1874,6 +1967,7 @@ export function parseWsFrame(raw: unknown): WsFrame | undefined {
           planSteps,
           lastSummary,
           updatedAt,
+          ...(telemetry ? { telemetry } : {}),
         },
       };
     }

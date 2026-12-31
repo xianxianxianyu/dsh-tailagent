@@ -226,9 +226,9 @@ test('v0.3.1 single reply authority: tailagent_room_send blocked in wake session
       signal: new AbortController().signal,
     });
     assert.match(prompt, /You are @alpha \(Agent\)/);
-    assert.match(prompt, /Do NOT call `tailagent_room_send`/);
-    assert.match(prompt, /Do NOT @mention your own handle \(@alpha\)/);
-    assert.match(prompt, /automatically posts your final reply/i);
+    assert.match(prompt, /NEVER call `tailagent_room_send`/);
+    assert.match(prompt, /never @mention @alpha/i);
+    assert.match(prompt, /auto-posted as @alpha/i);
 
     disposeTools();
   } finally {
@@ -504,11 +504,16 @@ test('v0.3.1 Bug 2B regression: turn-scoped state machine + cancel-then-drain ig
     assert.equal(turn1EndResolved, true, 'handleWake must await Turn 1 drain before resolving');
     assert.equal(bridge.getRoomState(room.roomId).kind, 'idle');
 
-    // Verify setup mounted coding preset 'standard' and denied tailagent_room_send.
-    assert.deepEqual(fake.resolveCalls, ['standard']);
-    assert.deepEqual(fake.mountCalls, ['standard']);
-    assert.equal(fake.createCalls[0].meta.agentPreset, 'standard');
-    assert.deepEqual(fake.restrictedHistory, [{ deny: ['tailagent_room_send', 'ask_user_question'] }]);
+    // Mouth skips mounting the full 'standard' coding preset by default to avoid host bloat
+    // (`dsh-cua`, `cua_run_code`, duplicate `AGENTS.md`), and still enforces Layer 0 deny list.
+    assert.deepEqual(fake.resolveCalls, []);
+    assert.deepEqual(fake.mountCalls, []);
+    assert.equal(fake.createCalls[0].meta.agentPreset, undefined);
+    assert.equal(fake.restrictedHistory.length, 1);
+    assert.ok(fake.restrictedHistory[0].deny.includes('tailagent_room_send'));
+    assert.ok(fake.restrictedHistory[0].deny.includes('ask_user_question'));
+    assert.ok(fake.restrictedHistory[0].deny.includes('bash'));
+    assert.ok(fake.restrictedHistory[0].deny.includes('write_file'));
 
     const trigger2 = await node.sendHumanMessage(room.roomId, '@alpha second');
     await bridge.handleWake({
@@ -596,8 +601,12 @@ test('v0.3.1 resume applies coding preset + deny restriction, and falls back to 
     assert.equal(fake.resumeCalls.length, 1);
     assert.equal(fake.resumeCalls[0].resumeSessionId, `tailagent-${room.roomId}-e1`);
     assert.equal(fake.createCalls.length, 0);
-    assert.deepEqual(fake.mountCalls, ['standard']);
-    assert.deepEqual(fake.restrictedHistory, [{ deny: ['tailagent_room_send', 'ask_user_question'] }]);
+    assert.deepEqual(fake.mountCalls, []);
+    assert.equal(fake.restrictedHistory.length, 1);
+    assert.ok(fake.restrictedHistory[0].deny.includes('tailagent_room_send'));
+    assert.ok(fake.restrictedHistory[0].deny.includes('ask_user_question'));
+    assert.ok(fake.restrictedHistory[0].deny.includes('bash'));
+    assert.ok(fake.restrictedHistory[0].deny.includes('write_file'));
     const reply = node.getRoomMessages(room.roomId).find((m) => m.senderKind === 'agent');
     assert.equal(reply.content, 'Resumed with standard preset.');
     await bridge.dispose();

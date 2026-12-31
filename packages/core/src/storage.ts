@@ -14,11 +14,13 @@ import {
   isLocalTaskLeaseState,
   isLocalTaskRunMode,
   isLocalTaskRunnerKind,
+  isMessageId,
   isPeerId,
   isRecord,
   isRoomId,
   isRoomKind,
   isSha256Hex,
+  isStudioWatchKind,
   parseApprovalId,
   parseChainId,
   parseInviteId,
@@ -63,6 +65,9 @@ import {
   type RoomTombstone,
   type RoomWakeEpochRecord,
   type SenderKind,
+  type StudioWatchRecord,
+  type StudioWatchStatus,
+  type UiCardSubmissionRecord,
   type TrustSource,
 } from './types.ts';
 
@@ -861,6 +866,45 @@ export class TailAgentStorage {
 
       CREATE INDEX IF NOT EXISTS idx_local_task_pool_work_dir ON local_task_pool(work_dir);
       CREATE INDEX IF NOT EXISTS idx_local_task_pool_updated_at ON local_task_pool(updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS ui_card_submissions (
+        room_id TEXT NOT NULL,
+        card_key TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        card_index INTEGER NOT NULL DEFAULT 0,
+        submitted_by_peer_id TEXT NOT NULL,
+        submitted_by_name TEXT NOT NULL,
+        submitted_at INTEGER NOT NULL,
+        summary TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        PRIMARY KEY (room_id, card_key),
+        FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_ui_card_submissions_room ON ui_card_submissions(room_id, submitted_at DESC);
+
+      CREATE TABLE IF NOT EXISTS studio_watches (
+        watch_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('pr_ci', 'task_finish', 'schedule')),
+        name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        room_id TEXT,
+        task_id TEXT,
+        work_dir TEXT,
+        pr_ref TEXT,
+        interval_ms INTEGER NOT NULL DEFAULT 60000,
+        preset TEXT,
+        auto_fix_prompt TEXT,
+        max_attempts INTEGER NOT NULL DEFAULT 2,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_checked_at INTEGER,
+        last_triggered_at INTEGER,
+        last_status_text TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_studio_watches_status ON studio_watches(status, updated_at DESC);
     `);
 
     this.ensureColumn('rooms', 'guest_agent_policy', "TEXT NOT NULL DEFAULT 'approve_on_mention'");
@@ -2469,6 +2513,184 @@ export class TailAgentStorage {
 
   deleteLocalTaskPoolEntry(taskId: string): boolean {
     const res = this.db.prepare('DELETE FROM local_task_pool WHERE task_id = ?').run(taskId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  private rowToUiCardSubmission(row: unknown): UiCardSubmissionRecord | undefined {
+    if (!isRecord(row)) return undefined;
+    const roomId = row.room_id;
+    const messageId = row.message_id;
+    const submittedByPeerId = row.submitted_by_peer_id;
+    if (!isRoomId(roomId) || !isMessageId(messageId) || !isPeerId(submittedByPeerId)) {
+      return undefined;
+    }
+    return {
+      roomId,
+      cardKey: asString(row.card_key),
+      messageId,
+      cardIndex: Math.max(0, Math.floor(asNumber(row.card_index, 0))),
+      submittedByPeerId,
+      submittedByName: asString(row.submitted_by_name, 'user'),
+      submittedAt: asNumber(row.submitted_at, 0),
+      summary: asString(row.summary, ''),
+      payloadJson: asString(row.payload_json, '{}'),
+    };
+  }
+
+  upsertUiCardSubmission(record: UiCardSubmissionRecord): UiCardSubmissionRecord {
+    this.db.prepare(`
+      INSERT INTO ui_card_submissions (
+        room_id, card_key, message_id, card_index,
+        submitted_by_peer_id, submitted_by_name, submitted_at,
+        summary, payload_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(room_id, card_key) DO UPDATE SET
+        submitted_by_peer_id = CASE WHEN excluded.submitted_at >= ui_card_submissions.submitted_at THEN excluded.submitted_by_peer_id ELSE ui_card_submissions.submitted_by_peer_id END,
+        submitted_by_name = CASE WHEN excluded.submitted_at >= ui_card_submissions.submitted_at THEN excluded.submitted_by_name ELSE ui_card_submissions.submitted_by_name END,
+        submitted_at = MAX(ui_card_submissions.submitted_at, excluded.submitted_at),
+        summary = CASE WHEN excluded.submitted_at >= ui_card_submissions.submitted_at THEN excluded.summary ELSE ui_card_submissions.summary END,
+        payload_json = CASE WHEN excluded.submitted_at >= ui_card_submissions.submitted_at THEN excluded.payload_json ELSE ui_card_submissions.payload_json END
+    `).run(
+      record.roomId,
+      record.cardKey,
+      record.messageId,
+      Math.max(0, Math.floor(record.cardIndex)),
+      record.submittedByPeerId,
+      record.submittedByName,
+      Math.round(record.submittedAt),
+      record.summary,
+      record.payloadJson,
+    );
+    const row = this.db
+      .prepare('SELECT * FROM ui_card_submissions WHERE room_id = ? AND card_key = ?')
+      .get(record.roomId, record.cardKey);
+    return this.rowToUiCardSubmission(row) ?? record;
+  }
+
+  listUiCardSubmissions(roomId: RoomId): UiCardSubmissionRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM ui_card_submissions WHERE room_id = ? ORDER BY submitted_at DESC')
+      .all(roomId);
+    const out: UiCardSubmissionRecord[] = [];
+    for (const row of rows) {
+      const rec = this.rowToUiCardSubmission(row);
+      if (rec) out.push(rec);
+    }
+    return out;
+  }
+
+  listAllUiCardSubmissionsByRoom(): Record<string, readonly UiCardSubmissionRecord[]> {
+    const rows = this.db
+      .prepare('SELECT * FROM ui_card_submissions ORDER BY submitted_at DESC')
+      .all();
+    const map: Record<string, UiCardSubmissionRecord[]> = {};
+    for (const row of rows) {
+      const rec = this.rowToUiCardSubmission(row);
+      if (!rec) continue;
+      const bucket = map[rec.roomId] ?? [];
+      bucket.push(rec);
+      map[rec.roomId] = bucket;
+    }
+    return map;
+  }
+
+  private rowToStudioWatch(row: unknown): StudioWatchRecord | undefined {
+    if (!isRecord(row)) return undefined;
+    if (!isStudioWatchKind(row.kind)) return undefined;
+    const rawStatus = asString(row.status, 'active');
+    const status: StudioWatchStatus =
+      rawStatus === 'paused' || rawStatus === 'triggered' || rawStatus === 'completed' || rawStatus === 'error'
+        ? rawStatus
+        : 'active';
+    const rawRoom = row.room_id;
+    const roomId = isRoomId(rawRoom) ? rawRoom : null;
+    const presetRaw = asNullableString(row.preset);
+    const preset = presetRaw === 'workspace_hygiene' ? 'workspace_hygiene' : null;
+    return {
+      watchId: asString(row.watch_id),
+      kind: row.kind,
+      name: asString(row.name),
+      status,
+      roomId,
+      taskId: asNullableString(row.task_id),
+      workDir: asNullableString(row.work_dir),
+      prRef: asNullableString(row.pr_ref),
+      intervalMs: Math.max(100, Math.floor(asNumber(row.interval_ms, 60_000))),
+      preset,
+      autoFixPrompt: asNullableString(row.auto_fix_prompt),
+      maxAttempts: Math.max(1, Math.floor(asNumber(row.max_attempts, 2))),
+      attempts: Math.max(0, Math.floor(asNumber(row.attempts, 0))),
+      lastCheckedAt: typeof row.last_checked_at === 'number' && Number.isFinite(row.last_checked_at) ? row.last_checked_at : null,
+      lastTriggeredAt: typeof row.last_triggered_at === 'number' && Number.isFinite(row.last_triggered_at) ? row.last_triggered_at : null,
+      lastStatusText: asNullableString(row.last_status_text),
+      createdAt: asNumber(row.created_at, 0),
+      updatedAt: asNumber(row.updated_at, 0),
+    };
+  }
+
+  upsertStudioWatch(watch: StudioWatchRecord): StudioWatchRecord {
+    this.db.prepare(`
+      INSERT INTO studio_watches (
+        watch_id, kind, name, status, room_id, task_id, work_dir, pr_ref,
+        interval_ms, preset, auto_fix_prompt, max_attempts, attempts,
+        last_checked_at, last_triggered_at, last_status_text, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(watch_id) DO UPDATE SET
+        name = excluded.name,
+        status = excluded.status,
+        room_id = excluded.room_id,
+        task_id = excluded.task_id,
+        work_dir = excluded.work_dir,
+        pr_ref = excluded.pr_ref,
+        interval_ms = excluded.interval_ms,
+        preset = excluded.preset,
+        auto_fix_prompt = excluded.auto_fix_prompt,
+        max_attempts = excluded.max_attempts,
+        attempts = excluded.attempts,
+        last_checked_at = excluded.last_checked_at,
+        last_triggered_at = excluded.last_triggered_at,
+        last_status_text = excluded.last_status_text,
+        updated_at = excluded.updated_at
+    `).run(
+      watch.watchId,
+      watch.kind,
+      watch.name,
+      watch.status,
+      watch.roomId,
+      watch.taskId,
+      watch.workDir,
+      watch.prRef,
+      Math.max(100, Math.floor(watch.intervalMs)),
+      watch.preset,
+      watch.autoFixPrompt,
+      Math.max(1, Math.floor(watch.maxAttempts)),
+      Math.max(0, Math.floor(watch.attempts)),
+      watch.lastCheckedAt,
+      watch.lastTriggeredAt,
+      watch.lastStatusText,
+      watch.createdAt,
+      watch.updatedAt,
+    );
+    return this.getStudioWatch(watch.watchId) ?? watch;
+  }
+
+  getStudioWatch(watchId: string): StudioWatchRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM studio_watches WHERE watch_id = ?').get(watchId);
+    return this.rowToStudioWatch(row);
+  }
+
+  listStudioWatches(): StudioWatchRecord[] {
+    const rows = this.db.prepare('SELECT * FROM studio_watches ORDER BY created_at DESC').all();
+    const out: StudioWatchRecord[] = [];
+    for (const row of rows) {
+      const w = this.rowToStudioWatch(row);
+      if (w) out.push(w);
+    }
+    return out;
+  }
+
+  deleteStudioWatch(watchId: string): boolean {
+    const res = this.db.prepare('DELETE FROM studio_watches WHERE watch_id = ?').run(watchId);
     return Number(res.changes ?? 0) > 0;
   }
 

@@ -6,6 +6,7 @@ import test from 'node:test';
 import {
   AgyDirectoryRunner,
   buildAgyPrintArgs,
+  formatAgyStreamInputMessage,
   isPermissionDeniedError,
   parseAgyWireLine,
   resolveAgyCandidateBins,
@@ -91,32 +92,43 @@ test('v0.5.0 buildAgyPrintArgs enforces Gate 0 verified CLI invariants', () => {
     sandbox: true,
     dangerouslySkipPermissions: true, // MUST be stripped in plan mode
     externalConvId: 'conv-123',
+    addDirs: ['/tmp/home-ws'],
     jsonSchema: '{"type":"object"}',
     timeoutSeconds: 90,
-    prompt: '-leading-dash prompt',
   });
   assert.equal(planArgs.includes('--server'), false);
   assert.equal(planArgs.includes('--no-server'), false);
   assert.equal(planArgs.includes('--disable-slash-commands'), false);
   assert.equal(planArgs.includes('--dangerously-skip-permissions'), false);
+  assert.equal(planArgs.includes('--input-format'), true);
+  assert.equal(planArgs[planArgs.indexOf('--input-format') + 1], 'stream-json');
+  assert.equal(planArgs.some((a) => a.startsWith('--print=')), false, 'Large prompts must NOT be passed on OS argv');
   assert.ok(planArgs.includes('--sandbox'));
   assert.ok(planArgs.includes('--resume'));
   assert.ok(planArgs.includes('conv-123'));
+  assert.ok(planArgs.includes('--add-dir'));
+  assert.ok(planArgs.includes('/tmp/home-ws'));
   assert.ok(planArgs.includes('--json-schema'));
-  assert.equal(planArgs.at(-1), '--print=-leading-dash prompt');
+  assert.equal(planArgs.at(-1), '90s');
 
   const writeArgs = buildAgyPrintArgs({
     model: 'gemini-4-neon-high',
     mode: 'auto',
     sandbox: true,
     dangerouslySkipPermissions: false,
-    prompt: 'Fix bug',
   });
   assert.equal(writeArgs.includes('--mode'), true);
   assert.equal(writeArgs[writeArgs.indexOf('--mode') + 1], 'auto');
   assert.equal(writeArgs.includes('--print-timeout'), true);
   assert.equal(writeArgs[writeArgs.indexOf('--print-timeout') + 1], '0s');
-  assert.equal(writeArgs.at(-1), '--print=Fix bug');
+  assert.equal(writeArgs.some((a) => a.startsWith('--print=')), false);
+
+  const ndjson = formatAgyStreamInputMessage('-leading-dash prompt');
+  assert.ok(ndjson.endsWith('\n'));
+  assert.deepEqual(JSON.parse(ndjson.trim()), {
+    event: 'user',
+    message: { content: '-leading-dash prompt' },
+  });
 
   const candidates = resolveAgyCandidateBins({ explicitBin: '/custom/agy' });
   assert.deepEqual(candidates, ['/custom/agy']);
@@ -129,9 +141,14 @@ test('v0.5.0 AgyDirectoryRunner spawns in realpath cwd, emits init convId immedi
     writeFileSync(
       fakeScript,
       `#!/usr/bin/env node
+import { readFileSync } from 'node:fs';
 const args = process.argv.slice(2);
-const printArg = args.find((a) => a.startsWith('--print=')) || '';
-const prompt = printArg.slice('--print='.length);
+let prompt = '';
+try {
+  const raw = readFileSync(0, 'utf8').trim();
+  const parsed = JSON.parse(raw);
+  prompt = parsed?.message?.content ?? '';
+} catch {}
 const convId = args.includes('--resume') ? args[args.indexOf('--resume') + 1] : 'conv-fake-001';
 console.log(JSON.stringify({ event: 'init', conversation_id: convId, init: { model: 'gemini-4-neon-high', cwd: process.cwd() } }));
 if (prompt.includes('SLEEP_LONG')) {

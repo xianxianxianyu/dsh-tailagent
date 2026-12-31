@@ -1,140 +1,242 @@
-import { memo, useMemo, type ReactNode } from 'react';
-import { MarkdownText, type MarkdownLabels } from '@deepseek-ai/dsh-client-ui-primitives/client';
-import type { RoomMember } from '../../shared/api.ts';
-import { hasRichMarkdown } from '../utils.ts';
+import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
+import {
+  FenceCodeBlock,
+  FenceMathBlock,
+  MarkdownDelegateProvider,
+  MarkdownText,
+  useMarkdownDelegate,
+  writeClipboard,
+  type MarkdownDelegateFenceInfo,
+  type MarkdownLabels,
+} from '@deepseek-ai/dsh-client-ui-primitives/client';
+import type { RoomMember, UiCardSubmissionRecord } from '../../shared/api.ts';
+import type { TailAgentLocaleKey } from '../locales.ts';
+import { tailAgentFenceRegistry } from '../markdown/default-registry.tsx';
+import type { FenceRenderContext, SvgLightboxPayload } from '../markdown/fence-registry.ts';
+import { extractMessageMentions } from '../markdown/mentions.ts';
+import {
+  extractTableDataFromElement,
+  tableDataToCsv,
+  tableDataToMarkdown,
+} from '../markdown/table-export.ts';
+
+type TranslateFn = (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
 
 interface MessageBodyProps {
   readonly content: string;
+  readonly messageId: string;
+  readonly roomId: string;
+  readonly senderHandle: string;
+  readonly isSameAccountSender: boolean;
   readonly members: readonly RoomMember[];
+  readonly uiCardSubmissions?: readonly UiCardSubmissionRecord[];
   readonly markdownLabels: MarkdownLabels;
+  readonly streaming?: boolean;
+  readonly t: TranslateFn;
   readonly onMentionClick: (handle: string) => void;
-}
-
-const INLINE_TOKEN_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|https?:\/\/[^\s<>()]+|(?:^|[\s([【（,;:!?])@[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![a-zA-Z0-9_@-]))/g;
-
-function renderSafePlainText(
-  content: string,
-  members: readonly RoomMember[],
-  onMentionClick: (handle: string) => void,
-): ReactNode[] {
-  const agentHandles = new Set(members.filter((m) => m.kind === 'agent').map((m) => m.handle.toLowerCase()));
-  const nodes: ReactNode[] = [];
-
-  INLINE_TOKEN_RE.lastIndex = 0;
-  let lastIndex = 0;
-  let key = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = INLINE_TOKEN_RE.exec(content)) !== null) {
-    const start = match.index;
-    const token = match[0] ?? '';
-    if (start > lastIndex) {
-      nodes.push(content.slice(lastIndex, start));
-    }
-
-    if (token.startsWith('`') && token.endsWith('`') && token.length >= 2) {
-      nodes.push(
-        <code key={key++} className="ta-inline-code">
-          {token.slice(1, -1)}
-        </code>,
-      );
-    } else if (token.startsWith('**') && token.endsWith('**') && token.length >= 4) {
-      nodes.push(<strong key={key++}>{token.slice(2, -2)}</strong>);
-    } else if (token.startsWith('*') && token.endsWith('*') && token.length >= 2) {
-      nodes.push(<em key={key++}>{token.slice(1, -1)}</em>);
-    } else if (token.startsWith('http://') || token.startsWith('https://')) {
-      nodes.push(
-        <a key={key++} className="ta-inline-link" href={token} target="_blank" rel="noreferrer noopener">
-          {token}
-        </a>,
-      );
-    } else {
-      const atIdx = token.indexOf('@');
-      const prefix = atIdx > 0 ? token.slice(0, atIdx) : '';
-      const rawHandle = atIdx >= 0 ? token.slice(atIdx + 1) : '';
-      const lower = rawHandle.toLowerCase();
-      if (prefix) nodes.push(prefix);
-      if (rawHandle) {
-        const isAgent = agentHandles.has(lower);
-        nodes.push(
-          <button
-            key={key++}
-            type="button"
-            className={`ta-mention${isAgent ? ' ta-mention-agent' : ''}`}
-            onClick={() => onMentionClick(rawHandle)}
-          >
-            @{rawHandle}
-          </button>,
-        );
-      } else {
-        nodes.push(token);
-      }
-    }
-
-    lastIndex = start + token.length;
-  }
-
-  if (lastIndex < content.length) {
-    nodes.push(content.slice(lastIndex));
-  }
-  return nodes;
-}
-
-function findMatchedMentions(content: string, members: readonly RoomMember[]): RoomMember[] {
-  const seen = new Set<string>();
-  const matched: RoomMember[] = [];
-  const byHandle = new Map(members.map((m) => [m.handle.toLowerCase(), m]));
-  const re = /(?:^|[\s([【（,;:!?])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})(?![a-zA-Z0-9_@-])/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(content)) !== null) {
-    const h = m[1]?.toLowerCase();
-    if (!h || seen.has(h)) continue;
-    const member = byHandle.get(h);
-    if (member) {
-      seen.add(h);
-      matched.push(member);
-    }
-  }
-  return matched;
+  readonly onSendReply?: (content: string) => Promise<void>;
+  readonly onSubmitUiCard?: (input: {
+    readonly roomId: string;
+    readonly messageId: string;
+    readonly cardIndex: number;
+    readonly summary: string;
+    readonly payloadJson?: string;
+  }) => Promise<unknown>;
+  readonly onDirectPlanAction?: (input: {
+    readonly action: 'execute' | 'cancel';
+    readonly planId: string;
+    readonly roomId: string;
+  }) => Promise<{ readonly summary: string }>;
+  readonly onCopied?: () => void;
+  readonly onOpenSvgLightbox?: (payload: SvgLightboxPayload) => void;
 }
 
 export const MessageBody = memo(function MessageBody({
   content,
+  messageId,
+  roomId,
+  senderHandle,
+  isSameAccountSender,
   members,
+  uiCardSubmissions,
   markdownLabels,
+  streaming = false,
+  t,
   onMentionClick,
+  onSendReply,
+  onSubmitUiCard,
+  onDirectPlanAction,
+  onCopied,
+  onOpenSvgLightbox,
 }: MessageBodyProps) {
-  const rich = useMemo(() => hasRichMarkdown(content), [content]);
-  const richMentions = useMemo(
-    () => (rich ? findMatchedMentions(content, members) : []),
-    [rich, content, members],
-  );
-  const plainNodes = useMemo(
-    () => (rich ? null : renderSafePlainText(content, members, onMentionClick)),
-    [rich, content, members, onMentionClick],
+  const rootRef = useRef<HTMLDivElement>(null);
+  const parentDelegate = useMarkdownDelegate();
+
+  const { allMentions, bodyText } = useMemo(
+    () => extractMessageMentions(content, members),
+    [content, members],
   );
 
-  if (rich) {
-    return (
-      <div className="ta-msg-body">
-        {richMentions.length > 0 && (
-          <div className="ta-md-mentions-row">
-            {richMentions.map((m) => (
-              <button
-                key={m.memberId}
-                type="button"
-                className={`ta-mention${m.kind === 'agent' ? ' ta-mention-agent' : ''}`}
-                onClick={() => onMentionClick(m.handle)}
-              >
-                @{m.handle}
-              </button>
-            ))}
-          </div>
-        )}
-        <MarkdownText text={content} labels={markdownLabels} />
-      </div>
+  const fenceCtx = useMemo<FenceRenderContext>(
+    () => ({
+      messageId,
+      roomId,
+      senderHandle,
+      isSameAccountSender,
+      members,
+      ...(uiCardSubmissions ? { uiCardSubmissions } : {}),
+      markdownLabels,
+      t,
+      ...(onSendReply ? { onSendReply } : {}),
+      ...(onSubmitUiCard ? { onSubmitUiCard } : {}),
+      ...(onDirectPlanAction ? { onDirectPlanAction } : {}),
+      ...(onCopied ? { onCopied } : {}),
+      ...(onOpenSvgLightbox ? { onOpenSvgLightbox } : {}),
+    }),
+    [
+      messageId,
+      roomId,
+      senderHandle,
+      isSameAccountSender,
+      members,
+      uiCardSubmissions,
+      markdownLabels,
+      t,
+      onSendReply,
+      onSubmitUiCard,
+      onDirectPlanAction,
+      onCopied,
+      onOpenSvgLightbox,
+    ],
+  );
+
+  const renderCode = useCallback(
+    (fence: MarkdownDelegateFenceInfo) =>
+      tailAgentFenceRegistry.resolve(fence, fenceCtx, {
+        passthrough: parentDelegate.renderCode,
+        fallback: (normalized) => {
+          if (!normalized.streaming && normalized.lang === 'math') {
+            return <FenceMathBlock code={normalized.code} />;
+          }
+          if (normalized.lang === 'diff' || normalized.lang === 'patch') {
+            return (
+              <FenceCodeBlock
+                lang={normalized.lang}
+                code={normalized.code}
+                streaming={normalized.streaming}
+                labels={markdownLabels.code}
+                diff
+              />
+            );
+          }
+          return (
+            <FenceCodeBlock
+              lang={normalized.lang}
+              code={normalized.code}
+              streaming={normalized.streaming}
+              labels={markdownLabels.code}
+            />
+          );
+        },
+      }),
+    [fenceCtx, parentDelegate.renderCode, markdownLabels.code],
+  );
+
+  // Enhance GFM tables rendered by MarkdownText with quiet Copy CSV / Copy Markdown actions
+  // without reparenting React-owned nodes (cleanly removed on cleanup).
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+
+    const injected: HTMLElement[] = [];
+    const enhancedWrappers: HTMLElement[] = [];
+    const timers: number[] = [];
+
+    const tables = Array.from(root.querySelectorAll('table')).filter(
+      (tbl) => !tbl.closest('.ta-data-table-scroll, .ta-uicard, .ta-artifact-card'),
     );
-  }
 
-  return <div className="ta-msg-body ta-plain-text">{plainNodes}</div>;
+    const csvLabel = t('md.copyCsv');
+    const mdLabel = t('md.copyMarkdown');
+    const copiedLabel = t('common.copied');
+
+    for (const tableEl of tables) {
+      const scrollHost = tableEl.parentElement;
+      if (!scrollHost) continue;
+      scrollHost.classList.add('ta-md-table-scroll');
+      enhancedWrappers.push(scrollHost);
+
+      const bar = document.createElement('div');
+      bar.className = 'ta-md-table-toolbar';
+      bar.setAttribute('data-testid', 'ta-md-table-toolbar');
+
+      const makeBtn = (label: string, testId: string, format: 'csv' | 'md') => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ta-md-table-btn';
+        btn.setAttribute('data-testid', testId);
+        btn.textContent = label;
+        btn.addEventListener('click', () => {
+          const data = extractTableDataFromElement(tableEl);
+          const payload = format === 'csv' ? tableDataToCsv(data) : tableDataToMarkdown(data);
+          void writeClipboard(payload).then((ok) => {
+            if (!ok) return;
+            btn.textContent = copiedLabel;
+            onCopied?.();
+            const timer = window.setTimeout(() => {
+              btn.textContent = label;
+            }, 1400);
+            timers.push(timer);
+          });
+        });
+        return btn;
+      };
+
+      bar.appendChild(makeBtn(csvLabel, 'ta-table-copy-csv', 'csv'));
+      bar.appendChild(makeBtn(mdLabel, 'ta-table-copy-md', 'md'));
+      scrollHost.insertBefore(bar, tableEl);
+      injected.push(bar);
+    }
+
+    return () => {
+      for (const timer of timers) window.clearTimeout(timer);
+      for (const node of injected) node.remove();
+      for (const wrap of enhancedWrappers) wrap.classList.remove('ta-md-table-scroll');
+    };
+  }, [bodyText, t, onCopied]);
+
+  return (
+    <div ref={rootRef} className="ta-msg-body ta-md-root" data-testid="ta-msg-body">
+      {allMentions.length > 0 && (
+        <div className="ta-md-mentions-row" data-testid="ta-md-mentions-row">
+          {allMentions.map((m) => (
+            <button
+              key={m.memberId}
+              type="button"
+              className={`ta-mention${m.kind === 'agent' ? ' ta-mention-agent' : ''}`}
+              onClick={() => onMentionClick(m.handle)}
+            >
+              @{m.handle}
+            </button>
+          ))}
+        </div>
+      )}
+      {bodyText.trim().length > 0 && (
+        <MarkdownDelegateProvider
+          openExternalLink={parentDelegate.openExternalLink}
+          openFile={parentDelegate.openFile}
+          fileImages={parentDelegate.fileImages}
+          getTriggerProps={parentDelegate.getTriggerProps}
+          renderCode={renderCode}
+        >
+          <MarkdownText
+            text={bodyText}
+            streaming={streaming}
+            omitHtml
+            labels={markdownLabels}
+          />
+        </MarkdownDelegateProvider>
+      )}
+    </div>
+  );
 });

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   IconCheckCircleFillRegular,
   IconChevronDownOutlineRegular,
@@ -24,9 +24,15 @@ import type {
   TaskPoolProjection,
   TaskRecord,
   TaskRevisionRecord,
+  TaskRuntimeTelemetry,
 } from '../../shared/api.ts';
 import { computeTaskPlanProgress } from '../../shared/plan-progress.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
+import {
+  DEFAULT_NEEDS_YOU_STALE_MS,
+  formatSilentDurationCompact,
+  type NeedsYouItem,
+} from '../studio/needs-you.ts';
 import {
   avatarBackground,
   avatarInitials,
@@ -35,6 +41,7 @@ import {
   memberDisplayName,
 } from '../utils.ts';
 import { MembersPopover } from './MembersPopover.tsx';
+import { NeedsYouCard } from './NeedsYouCard.tsx';
 import type { TaskPoolInspectTarget } from './TaskPoolDetailModal.tsx';
 import { TaskSpecPanel } from './TaskSpecPanel.tsx';
 
@@ -50,12 +57,15 @@ interface RightFloatingRailProps {
   readonly tasks: readonly TaskRecord[];
   readonly localTaskPool: readonly LocalTaskPoolEntry[];
   readonly remoteTaskProjections: readonly TaskPoolProjection[];
+  readonly taskTelemetryById: Readonly<Record<string, TaskRuntimeTelemetry>>;
+  readonly needsYouItems: readonly NeedsYouItem[];
   readonly selectedTaskId: string | null;
   readonly taskDetailById: Readonly<Record<string, TaskDetail>>;
   readonly playbooks: PlaybookListResult | null;
   readonly t: (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
   readonly onToggleExpand: () => void;
   readonly onCloseNarrow: () => void;
+  readonly onOpenCommandPalette: () => void;
   readonly onOpenSettings: () => void;
   readonly onOpenInvite: (tab?: 'tailnet' | 'lan') => void;
   readonly onMention: (handle: string) => void;
@@ -108,6 +118,11 @@ interface RightFloatingRailProps {
     approvalId: string,
     decision: AgentToolApprovalDecision,
   ) => Promise<void>;
+  readonly onDecideWakeApproval?: (approvalId: string, decision: 'approve' | 'deny') => Promise<void>;
+  readonly onJumpToMessage?: (roomId: string, seq: number) => void;
+  readonly onSelectPlanTask?: (roomId: string, taskId: string) => void;
+  readonly onOpenNeedsYouTask?: (item: Extract<NeedsYouItem, { readonly kind: 'task_stale' | 'task_blocked' }>) => void;
+  readonly onOpenWatchAlert?: (item: Extract<NeedsYouItem, { readonly kind: 'watch_alert' }>) => void;
   readonly onExecuteTaskMerge?: (taskId: string) => Promise<void>;
 }
 
@@ -115,6 +130,7 @@ const MAX_VISIBLE_AVATARS = 5;
 
 interface AggregatedPoolCard {
   readonly key: string;
+  readonly taskId: string;
   readonly nodeLabel: string;
   readonly title: string;
   readonly summary: string;
@@ -122,6 +138,10 @@ interface AggregatedPoolCard {
   readonly boardRoomIds: readonly string[];
   readonly planSteps: readonly TaskPlanStep[];
   readonly updatedAt: number;
+  readonly currentActivity: string | null;
+  readonly startedAt: number;
+  readonly lastActivityAt: number;
+  readonly isStale: boolean;
   readonly target: TaskPoolInspectTarget;
 }
 
@@ -137,12 +157,15 @@ export function RightFloatingRail({
   tasks,
   localTaskPool,
   remoteTaskProjections,
+  taskTelemetryById,
+  needsYouItems,
   selectedTaskId,
   taskDetailById,
   playbooks,
   t,
   onToggleExpand,
   onCloseNarrow,
+  onOpenCommandPalette,
   onOpenSettings,
   onOpenInvite,
   onMention,
@@ -162,11 +185,17 @@ export function RightFloatingRail({
   onAddPlanStep,
   onTriggerBlindReview,
   onDecideToolApproval,
+  onDecideWakeApproval,
+  onJumpToMessage,
+  onSelectPlanTask,
+  onOpenNeedsYouTask,
+  onOpenWatchAlert,
   onExecuteTaskMerge,
 }: RightFloatingRailProps) {
   const [membersOpen, setMembersOpen] = useState(false);
   const [creatingTask, setCreatingTask] = useState(false);
   const [completedPoolOpen, setCompletedPoolOpen] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const membersAnchorRef = useRef<HTMLDivElement>(null);
 
   const isGuest = room ? isRoomGuestOnSelf(room, snapshot) : false;
@@ -195,34 +224,73 @@ export function RightFloatingRail({
 
   // Aggregate Local Task Pool + cross-machine Task Pool projections into quiet floating cards.
   const aggregatedPoolCards = useMemo<readonly AggregatedPoolCard[]>(() => {
-    const localCards: AggregatedPoolCard[] = localTaskPool.map((entry) => ({
-      key: `local:${entry.taskId}`,
-      nodeLabel: entry.ownerHandle || snapshot?.self.agentHandle || 'local',
-      title: entry.title,
-      summary: entry.lastSummary,
-      leaseState: entry.workSession.leaseState,
-      boardRoomIds: entry.boardRoomIds,
-      planSteps: entry.planSteps,
-      updatedAt: entry.updatedAt,
-      target: { kind: 'local', entry },
-    }));
-    const remoteCards: AggregatedPoolCard[] = remoteTaskProjections.map((proj) => ({
-      key: `remote:${proj.ownerPeerId}:${proj.taskId}`,
-      nodeLabel: proj.ownerHandle || proj.ownerDisplayName,
-      title: proj.title,
-      summary: proj.lastSummary,
-      leaseState: proj.leaseState,
-      boardRoomIds: proj.boardRoomIds,
-      planSteps: proj.planSteps,
-      updatedAt: proj.updatedAt,
-      target: { kind: 'remote', projection: proj },
-    }));
+    const localCards: AggregatedPoolCard[] = localTaskPool.map((entry) => {
+      const tel = taskTelemetryById[entry.taskId];
+      const lastAct = Math.max(entry.workSession.lastActiveAt || 0, tel?.lastActivityAt || 0, entry.updatedAt || 0);
+      const silentMs = Math.max(0, nowTick - lastAct);
+      const isStale =
+        entry.workSession.leaseState === 'stale' ||
+        (entry.workSession.leaseState === 'busy' && (tel?.isStale || silentMs >= DEFAULT_NEEDS_YOU_STALE_MS));
+      return {
+        key: `local:${entry.taskId}`,
+        taskId: entry.taskId,
+        nodeLabel: entry.ownerHandle || snapshot?.self.agentHandle || 'local',
+        title: entry.title,
+        summary: entry.lastSummary,
+        leaseState: entry.workSession.leaseState,
+        boardRoomIds: entry.boardRoomIds,
+        planSteps: entry.planSteps,
+        updatedAt: entry.updatedAt,
+        currentActivity: tel?.currentActivity ?? null,
+        startedAt: tel?.startedAt ?? entry.createdAt,
+        lastActivityAt: lastAct,
+        isStale,
+        target: { kind: 'local', entry },
+      };
+    });
+    const remoteCards: AggregatedPoolCard[] = remoteTaskProjections.map((proj) => {
+      const rTel = proj.telemetry;
+      const lastAct = Math.max(rTel?.lastActivityAt || 0, proj.updatedAt || 0);
+      const silentMs = Math.max(0, nowTick - lastAct);
+      const isStale =
+        proj.leaseState === 'stale' ||
+        (proj.leaseState === 'busy' && (rTel?.isStale || silentMs >= DEFAULT_NEEDS_YOU_STALE_MS));
+      return {
+        key: `remote:${proj.ownerPeerId}:${proj.taskId}`,
+        taskId: proj.taskId,
+        nodeLabel: proj.ownerHandle || proj.ownerDisplayName,
+        title: proj.title,
+        summary: proj.lastSummary,
+        leaseState: proj.leaseState,
+        boardRoomIds: proj.boardRoomIds,
+        planSteps: proj.planSteps,
+        updatedAt: proj.updatedAt,
+        currentActivity: rTel?.currentActivity ?? null,
+        startedAt: rTel?.startedAt ?? proj.updatedAt,
+        lastActivityAt: lastAct,
+        isStale,
+        target: { kind: 'remote', projection: proj },
+      };
+    });
     return [...localCards, ...remoteCards].sort((a, b) => {
+      if (a.isStale && !b.isStale) return -1;
+      if (b.isStale && !a.isStale) return 1;
       if (a.leaseState === 'busy' && b.leaseState !== 'busy') return -1;
       if (b.leaseState === 'busy' && a.leaseState !== 'busy') return 1;
       return b.updatedAt - a.updatedAt;
     });
-  }, [localTaskPool, remoteTaskProjections, snapshot?.self.agentHandle]);
+  }, [localTaskPool, remoteTaskProjections, taskTelemetryById, snapshot?.self.agentHandle, nowTick]);
+
+  const hasBusyPoolCard = useMemo(
+    () => aggregatedPoolCards.some((c) => c.leaseState === 'busy' || c.leaseState === 'stale'),
+    [aggregatedPoolCards],
+  );
+
+  useEffect(() => {
+    if (!hasBusyPoolCard) return;
+    const timer = window.setInterval(() => setNowTick(Date.now()), 5000);
+    return () => window.clearInterval(timer);
+  }, [hasBusyPoolCard]);
 
   const activePoolCards = useMemo(
     () => aggregatedPoolCards.filter((c) => c.leaseState !== 'closed'),
@@ -236,12 +304,22 @@ export function RightFloatingRail({
   const renderPoolCard = (card: AggregatedPoolCard) => {
     const progress = card.planSteps.length > 0 ? computeTaskPlanProgress(card.planSteps) : null;
     const dotClass =
-      card.leaseState === 'busy'
-        ? 'ta-dot-blue'
-        : card.leaseState === 'stale'
-          ? 'ta-dot-amber'
+      card.isStale
+        ? 'ta-dot-amber'
+        : card.leaseState === 'busy'
+          ? 'ta-dot-blue'
           : 'ta-dot-green';
     const hasBoard = card.boardRoomIds.length > 0;
+    const silentMs = Math.max(0, nowTick - card.lastActivityAt);
+    const elapsedMs = Math.max(0, nowTick - card.startedAt);
+    const heartbeatLine = card.isStale
+      ? formatTemplate(t('studio.heartbeatStale'), { silent: formatSilentDurationCompact(silentMs) })
+      : card.leaseState === 'busy' && card.currentActivity
+        ? formatTemplate(t('studio.heartbeatRunning'), {
+            activity: card.currentActivity,
+            elapsed: formatSilentDurationCompact(elapsedMs),
+          })
+        : null;
     return (
       <div
         key={card.key}
@@ -280,7 +358,15 @@ export function RightFloatingRail({
           )}
         </div>
         <div className="ta-pool-card-title">{card.title}</div>
-        {card.summary && (
+        {heartbeatLine && (
+          <div
+            className={`ta-pool-heartbeat-line${card.isStale ? ' ta-stale' : ''}`}
+            data-testid={`ta-pool-heartbeat-${card.taskId}`}
+          >
+            {heartbeatLine}
+          </div>
+        )}
+        {!heartbeatLine && card.summary && (
           <div className="ta-pool-card-summary">{card.summary}</div>
         )}
         {progress && progress.total > 0 && (
@@ -371,6 +457,17 @@ export function RightFloatingRail({
         )}
 
         <div className="ta-float-row1-end">
+          <Tooltip label={t('cmdk.triggerTooltip')} side="bottom">
+            <button
+              type="button"
+              className="ta-floating-icon-btn ta-row1-cmdk-btn"
+              data-testid="ta-open-cmdk-btn"
+              aria-label={t('cmdk.title')}
+              onClick={onOpenCommandPalette}
+            >
+              <span className="ta-cmdk-btn-label">⌘K</span>
+            </button>
+          </Tooltip>
           <Tooltip label={t('topnav.settings')} side="bottom">
             <button
               type="button"
@@ -408,6 +505,30 @@ export function RightFloatingRail({
           />
         )}
       </div>
+
+      {/* Sticky Needs You Attention Queue (Zero-Noise: renders 0px when empty!) */}
+      {!detailActive && needsYouItems.length > 0 && (
+        <div className="ta-needs-you-sticky">
+          <NeedsYouCard
+            items={needsYouItems}
+            t={t}
+            onDecideToolApproval={async (roomId, agentMemberId, approvalId, decision) => {
+              if (onDecideToolApproval) {
+                await onDecideToolApproval(roomId, agentMemberId, approvalId, decision);
+              }
+            }}
+            onDecideWakeApproval={async (approvalId, decision) => {
+              if (onDecideWakeApproval) {
+                await onDecideWakeApproval(approvalId, decision);
+              }
+            }}
+            onJumpToMessage={(roomId, seq) => onJumpToMessage?.(roomId, seq)}
+            onSelectPlanTask={(roomId, taskId) => onSelectPlanTask?.(roomId, taskId)}
+            onOpenTaskInspector={(item) => onOpenNeedsYouTask?.(item)}
+            onOpenWatchAlert={(item) => onOpenWatchAlert?.(item)}
+          />
+        </div>
+      )}
 
       {/* Row 2+: ONLY Aggregated Task Progress Cards (Local Task Pool + Remote Projections + Room Tasks) */}
       {room && (

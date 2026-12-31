@@ -19,6 +19,11 @@ import {
 } from './home-workspace.ts';
 import type { LocalIdentity } from './identity.ts';
 import { sanitizeTaskPlanSteps } from './plan-progress.ts';
+import {
+  formatSteersForPrompt,
+  type TaskSteerEntry,
+  type TaskTelemetryRegistry,
+} from './task-telemetry.ts';
 import type { TailAgentStorage } from './storage.ts';
 import {
   isLocalTaskRunMode,
@@ -267,6 +272,7 @@ export interface LocalTaskPoolManagerDeps {
   readonly storage: TailAgentStorage;
   readonly getHomeWorkspacePath: () => string;
   readonly now: () => number;
+  readonly telemetry?: TaskTelemetryRegistry;
   readonly onTaskPoolChanged: (
     entries: readonly LocalTaskPoolEntry[],
     projection?: TaskPoolProjection,
@@ -367,6 +373,7 @@ export class LocalTaskPoolManager {
   }
 
   toProjection(entry: LocalTaskPoolEntry): TaskPoolProjection {
+    const telemetry = this.deps.telemetry?.toProjectionTelemetry(entry.taskId);
     return {
       taskId: entry.taskId,
       ownerPeerId: this.deps.identity.peerId,
@@ -382,7 +389,36 @@ export class LocalTaskPoolManager {
       planSteps: [...entry.planSteps],
       lastSummary: entry.lastSummary.slice(0, 400),
       updatedAt: entry.updatedAt,
+      ...(telemetry ? { telemetry } : {}),
     };
+  }
+
+  recordSteerEvent(taskId: string, steer: TaskSteerEntry): LocalTaskPoolEntry | null {
+    const existing = this.deps.storage.getLocalTaskPoolEntry(taskId);
+    if (!existing) return null;
+    const historyLine = `[${new Date(steer.createdAt).toISOString()}] event=steer author=@${steer.authorHandle}: ${steer.message.replace(/\s+/g, ' ').slice(0, 220)}`;
+    this.writeTaskLedger(existing, historyLine);
+    return this.decorateEntry(existing);
+  }
+
+  markClosed(taskId: string, reason?: string): LocalTaskPoolEntry | null {
+    const existing = this.deps.storage.getLocalTaskPoolEntry(taskId);
+    if (!existing) return null;
+    const nowMs = this.deps.now();
+    const closed: LocalTaskPoolEntry = this.deps.storage.upsertLocalTaskPoolEntry({
+      ...existing,
+      workSession: {
+        ...existing.workSession,
+        leaseState: 'closed',
+        lastActiveAt: nowMs,
+      },
+      updatedAt: nowMs,
+    });
+    const historyLine = `[${new Date(nowMs).toISOString()}] event=closed${reason ? `: ${reason.replace(/\s+/g, ' ').slice(0, 180)}` : ''}`;
+    this.writeTaskLedger(closed, historyLine);
+    const decorated = this.decorateEntry(closed);
+    this.deps.onTaskPoolChanged(this.listEntries({ includeClosed: true }), this.toProjection(decorated));
+    return decorated;
   }
 
   listEntries(options?: { readonly includeClosed?: boolean }): LocalTaskPoolEntry[] {
@@ -426,6 +462,35 @@ export class LocalTaskPoolManager {
       }
     }
     return [...busy];
+  }
+
+  /**
+   * Startup / crash recovery: releases any `local_task_pool` rows left in `leaseState: 'busy'`
+   * whose task is not actively running in this process back to `'idle'`.
+   */
+  reconcileStaleLeases(activeTaskIds: ReadonlySet<string> = new Set()): readonly LocalTaskPoolEntry[] {
+    const nowMs = this.deps.now();
+    const recovered: LocalTaskPoolEntry[] = [];
+    for (const entry of this.deps.storage.listLocalTaskPoolEntries({ includeClosed: true })) {
+      if (entry.workSession.leaseState !== 'busy') continue;
+      if (activeTaskIds.has(entry.taskId)) continue;
+      const updated = this.deps.storage.upsertLocalTaskPoolEntry({
+        ...entry,
+        workSession: {
+          ...entry.workSession,
+          leaseState: 'idle',
+          lastActiveAt: nowMs,
+        },
+        lastSummary: entry.lastSummary || 'Interrupted by restart — lease recovered',
+        updatedAt: nowMs,
+      });
+      this.writeTaskLedger(updated);
+      recovered.push(this.decorateEntry(updated));
+    }
+    if (recovered.length > 0) {
+      this.deps.onTaskPoolChanged(this.listEntries({ includeClosed: true }));
+    }
+    return recovered;
   }
 
   taskLookup(input: TaskLookupInput = {}): readonly TaskLookupMatch[] {
@@ -673,29 +738,41 @@ export class LocalTaskPoolManager {
       updatedAt: nowMs,
     });
     this.writeTaskLedger(busyEntry);
+    this.deps.telemetry?.startTask({
+      taskId,
+      activity: `Running ${input.mode} turn ${baseTurnCount + 1}`,
+      startedAt: nowMs,
+    });
     this.deps.onTaskPoolChanged(this.listEntries({ includeClosed: true }), this.toProjection(busyEntry));
+
+    const pendingSteers = this.deps.telemetry?.drainPendingSteers(taskId, nowMs) ?? [];
+    const steerBlock = formatSteersForPrompt(pendingSteers);
+    const effectivePrompt = steerBlock ? `${prompt}\n\n${steerBlock}` : prompt;
 
     const executor = input.executor ?? this.defaultExecutor;
     try {
-      const execOut: TaskRunExecutorOutput = executor
-        ? await executor({
-            taskId,
-            title,
-            workDir: canonicalWorkDir,
-            branch: liveBranch,
-            mode: input.mode,
-            prompt,
-            runner,
-            externalSessionId: nextExternalSessionId,
-            reusedSession,
-            reuseDecision,
-            seededSummaryMarkdown,
-            previousSummary: existing?.lastSummary ?? '',
-            turnNumber: baseTurnCount + 1,
-          })
-        : {
-            summary: `[${input.mode}] Executed turn ${baseTurnCount + 1} (${reuseDecision}) for "${title}"`,
-          };
+      if (!executor) {
+        throw new TailAgentError(
+          'NO_TASK_EXECUTOR',
+          `No Hand executor is wired for local task ${taskId} (runner=${runner}).`,
+          503,
+        );
+      }
+      const execOut: TaskRunExecutorOutput = await executor({
+        taskId,
+        title,
+        workDir: canonicalWorkDir,
+        branch: liveBranch,
+        mode: input.mode,
+        prompt: effectivePrompt,
+        runner,
+        externalSessionId: nextExternalSessionId,
+        reusedSession,
+        reuseDecision,
+        seededSummaryMarkdown,
+        previousSummary: existing?.lastSummary ?? '',
+        turnNumber: baseTurnCount + 1,
+      });
 
       const finishedAt = this.deps.now();
       const postHeadSha = resolveGitHeadSha(canonicalWorkDir) ?? liveHeadSha;
@@ -721,6 +798,11 @@ export class LocalTaskPoolManager {
         updatedAt: finishedAt,
       });
 
+      this.deps.telemetry?.finishTask(taskId, {
+        status: 'completed',
+        summary: cleanSummary,
+        finishedAt,
+      });
       const historyLine = `[${new Date(finishedAt).toISOString()}] turn=${baseTurnCount + 1} mode=${input.mode} decision=${reuseDecision} session=${finalSessionId}: ${cleanSummary.replace(/\s+/g, ' ').slice(0, 180)}`;
       const mdPath = this.writeTaskLedger(settledEntry, historyLine);
       const decorated = this.decorateEntry(settledEntry);
@@ -740,6 +822,11 @@ export class LocalTaskPoolManager {
     } catch (err) {
       const failedAt = this.deps.now();
       const errMsg = err instanceof Error ? err.message : String(err);
+      this.deps.telemetry?.finishTask(taskId, {
+        status: 'failed',
+        summary: errMsg,
+        finishedAt: failedAt,
+      });
       const releasedEntry: LocalTaskPoolEntry = this.deps.storage.upsertLocalTaskPoolEntry({
         ...busyEntry,
         workSession: {

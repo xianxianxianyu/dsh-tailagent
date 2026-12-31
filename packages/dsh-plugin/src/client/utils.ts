@@ -62,7 +62,7 @@ export function hasRichMarkdown(content: string): boolean {
   if (/^\s{0,3}#{1,6}\s+\S/m.test(content)) return true;
   if (/^\s{0,3}>\s+\S/m.test(content)) return true;
   if (/^\s{0,3}(?:[-*+]|\d+\.)\s+\S/m.test(content)) return true;
-  if (/^\s*\|.+\|\s*$/m.test(content) && /^\s*\|[\s:-]+\|\s*$/m.test(content)) return true;
+  if (/^\s*\|.+\|\s*$/m.test(content) && /^\s*\|[\s:|-]*-[\s:|-]*\|\s*$/m.test(content)) return true;
   if (/\$\$[\s\S]+?\$\$/.test(content)) return true;
   if (/\[[^\]]+\]\(https?:\/\/[^)]+\)/.test(content)) return true;
   return false;

@@ -64,6 +64,8 @@ export interface HandLaunchSpec {
   readonly dangerouslySkipPermissions?: boolean;
   readonly jsonSchema?: string;
   readonly timeoutSeconds?: number;
+  readonly addDirs?: readonly string[];
+  readonly env?: NodeJS.ProcessEnv;
   readonly prompt: string;
   readonly signal: AbortSignal;
 }

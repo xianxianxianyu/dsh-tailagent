@@ -124,11 +124,11 @@ test('Room single-primary sync, H2H=0 wakeups, incremental delta wake, clean ter
     assert.equal(wakesB.length, 1);
     assert.deepEqual(wakesB[0].deltaMessages.map((m) => m.seq), [1, 2, 3]);
 
-    // 3. Second @beta mention delivers ONLY incremental delta since last_read_seq (seq 4..6).
+    // 3. Second @beta mention delivers ONLY incremental delta since last_read_seq (seq 5..6; beta's own seq=4 reply is NOT echoed back).
     await nodeB.sendHumanMessage(room.roomId, 'human side note');
     await nodeA.sendHumanMessage(room.roomId, '@beta check that note too');
     await waitFor(() => wakesB.length === 2 && nodeA.getRoomMessages(room.roomId).length === 7);
-    assert.deepEqual(wakesB[1].deltaMessages.map((m) => m.seq), [4, 5, 6]);
+    assert.deepEqual(wakesB[1].deltaMessages.map((m) => m.seq), [5, 6]);
     assert.equal(wakesA.length, 0);
 
     // 4. Circuit breaker halts A2A ping-pong at maxHops=3 and posts visible system notice.

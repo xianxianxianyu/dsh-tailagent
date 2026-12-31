@@ -513,20 +513,25 @@ test('Real two-profile dsh E2E: native client bundle boot, SSE stream, LAN match
     assert.equal(mockBLogs1.length, 1, 'Node B agent must wake exactly once');
     const toolsB = mockBLogs1[0].toolNames ?? [];
     assert.equal(toolsB.includes('tailagent_room_send'), false, `Wake session must hide tailagent_room_send; got: ${toolsB.join(', ')}`);
-    assert.equal(toolsB.includes('ask_user_question'), false, `Wake session must hide ask_user_question; got: ${toolsB.join(', ')}`);
-    assert.equal(toolsB.includes('tailagent_room_read'), true, `Wake session must keep tailagent_room_read; got: ${toolsB.join(', ')}`);
+    assert.equal(toolsB.includes('ta_room'), true, `Wake session must keep ta_room; got: ${toolsB.join(', ')}`);
+    assert.equal(toolsB.includes('cua_run_code'), false, `Wake session must never expose cua_run_code; got: ${toolsB.join(', ')}`);
     assert.ok(nodeBReply.trace, 'Completed agent reply must persist compact CoT trace');
     assert.ok(Array.isArray(nodeBReply.trace.steps) && nodeBReply.trace.steps.length >= 1);
     assert.equal(nodeBReply.trace.status, 'completed');
     assert.equal(
-      toolsB.includes('bash') || toolsB.includes('pwsh'),
-      true,
-      `Wake session must mount coding preset with shell tool; got: ${toolsB.join(', ')}`,
+      toolsB.some((n) => ['bash', 'pwsh', 'write', 'write_file', 'edit', 'edit_file', 'apply_patch', 'todo_write'].includes(n)),
+      false,
+      `Layer 0 Mouth boundary must strip shell & repo-write tools; got: ${toolsB.join(', ')}`,
     );
     assert.equal(
-      toolsB.some((n) => n === 'read' || n === 'read_file' || n === 'write_file' || n === 'glob' || n === 'grep'),
+      toolsB.some((n) => n === 'read' || n === 'read_file' || n === 'glob' || n === 'grep'),
       true,
-      `Wake session must mount coding preset with fs tools; got: ${toolsB.join(', ')}`,
+      `Wake session must keep read-only fs inspection tools; got: ${toolsB.join(', ')}`,
+    );
+    assert.equal(
+      toolsB.includes('ta_brain_plan') && toolsB.includes('ta_plan_execute') && toolsB.includes('ta_caselaw'),
+      true,
+      `Wake session must mount Context Orchestration tools; got: ${toolsB.join(', ')}`,
     );
 
     await waitFor(
@@ -578,13 +583,16 @@ function isSessionLockHeld(sessionDir) {
   }
 }
 
-    // 8a. Verify Node B's persisted session projection cache records agentPreset: 'standard' (NOT null)
+    // 8a. Verify Node B's persisted session projection cache isolates Mouth as preset-free
+    // (agentPreset=null, complete exclusive tailagent-mouth-constitution section, no cua_run_code)
     // and its epoch-1 JSONL session header carries origin: "side" (hidden from sidebar & search).
     const wakeSessionIdE1 = `tailagent-${roomId}-e1`;
     const projCachePath = join(homeB, 'storages', 'session_projcache', 'sessions', `${wakeSessionIdE1}.json`);
     if (existsSync(projCachePath)) {
       const projRaw = readFileSync(projCachePath, 'utf8');
-      assert.match(projRaw, /"agentPreset":\{"ver":\d+,"seq":-?\d+,"val":"standard"\}/, 'Session projcache must record agentPreset=standard');
+      assert.match(projRaw, /"agentPreset":\{"ver":\d+,"seq":-?\d+,"val":null\}/, 'Session projcache must keep Mouth preset-free (agentPreset=null)');
+      assert.doesNotMatch(projRaw, /computer-use:dsh-cua/, 'Session projcache must not contain computer-use:dsh-cua prompt section');
+      assert.match(projRaw, /tailagent-mouth-constitution/, 'Session projcache must mount tailagent-mouth-constitution section');
     }
     const e1SessionDir = findDirRecursive(join(homeB, 'sessions'), wakeSessionIdE1);
     assert.ok(e1SessionDir, `Expected persisted session dir for ${wakeSessionIdE1} under ${join(homeB, 'sessions')}`);
@@ -604,7 +612,7 @@ function isSessionLockHeld(sessionDir) {
       (m) => m.senderKind === 'agent' && m.content.includes('tool-trace verified'),
     );
     assert.ok(toolTraceReply.trace);
-    assert.ok(toolTraceReply.trace.steps.some((s) => s.kind === 'tool' && s.title === 'tailagent_room_read'), 'Persisted trace must include tailagent_room_read tool step');
+    assert.ok(toolTraceReply.trace.steps.some((s) => s.kind === 'tool' && s.title === 'ta_room'), 'Persisted trace must include ta_room tool step');
 
     // 8c. Real dsh ApprovalService bridge: non-same-account LAN peer MUST get 403; host owner Allow/Deny resolves cleanly.
     const findWaitingApprovalOn = async (nodeClient) => {
@@ -620,7 +628,7 @@ function isSessionLockHeld(sessionDir) {
       pendingAllow = await findWaitingApprovalOn(nodeB);
       return Boolean(pendingAllow);
     }, 'Node B entered awaiting_approval via real dsh ApprovalService', 10_000);
-    assert.equal(pendingAllow.approval.toolName, 'e2e_escalated_action');
+    assert.equal(pendingAllow.approval.toolName, 'read_file');
     assert.equal(pendingAllow.approval.sandbox, 'danger-full-access');
     assert.equal(pendingAllow.approval.canApprove, true);
 
@@ -1490,6 +1498,74 @@ function isSessionLockHeld(sessionDir) {
     const poolRes = await nodeA.rpc('listLocalTaskPool', {});
     assert.equal(poolRes.status, 200);
     assert.ok(Array.isArray(poolRes.json.data.entries));
+
+    // 9i. v0.8.4 Wave 2 E2E: Real two-profile P2P sync of ui_card submission + same-account Case Law + Watch lifecycle!
+    const uiCardMsgRes = await nodeA.rpc('sendMessage', {
+      roomId: primaryRoomIdA,
+      content: 'Confirm release plan:\n```ui-card\n{"type":"confirm","title":"Ship Wave 2","confirmLabel":"Approve"}\n```',
+    });
+    assert.equal(uiCardMsgRes.status, 200, `uiCard sendMessage failed: ${uiCardMsgRes.text}`);
+    const uiCardMsgId = uiCardMsgRes.json.data.messageId;
+    await waitFor(async () => {
+      const msgsB = await nodeB.rpc('roomMessages', { roomId: primaryRoomIdA });
+      return Boolean(msgsB.json?.data?.some((m) => m.messageId === uiCardMsgId));
+    }, 'nodeB received ui-card message in primaryRoomIdA', 8000);
+
+    const cardKey = `${uiCardMsgId}:0`;
+    const submitCardRes = await nodeA.rpc('room.uiCardSubmit', {
+      roomId: primaryRoomIdA,
+      messageId: uiCardMsgId,
+      cardIndex: 0,
+      cardKey,
+      summary: 'Approved Wave 2 rollout',
+      payload: { approved: true },
+    });
+    assert.equal(submitCardRes.status, 200, `room.uiCardSubmit failed: ${submitCardRes.text}`);
+    assert.equal(submitCardRes.json.data.cardKey, cardKey);
+
+    await waitFor(async () => {
+      const stB = await nodeB.rpc('state');
+      const subsB = stB.json?.data?.uiCardSubmissionsByRoom?.[primaryRoomIdA] ?? [];
+      return subsB.some((s) => s.cardKey === cardKey && s.summary === 'Approved Wave 2 rollout');
+    }, 'ui_card submission replicated P2P from nodeA to nodeB', 8000);
+
+    // Record Case Law on nodeA -> auto-syncs over Ed25519-signed studio/rpc to same-account nodeB!
+    const recordCaseRes = await nodeA.rpc('caseLaw.record', {
+      scope: 'e2e-repo',
+      trigger: 'Running two-profile asset sync in E2E',
+      wrongMove: 'Leaving Case Law isolated to one node',
+      ruling: 'Sync Case Law records across all same-account peers via CRDT merge',
+      evidence: `room:${primaryRoomIdA}#e2e`,
+    });
+    assert.equal(recordCaseRes.status, 200, `caseLaw.record failed: ${recordCaseRes.text}`);
+    const recordedCaseId = recordCaseRes.json.data.id;
+    assert.ok(recordedCaseId && recordedCaseId.startsWith('CL-'), `Expected CL-xxx id, got ${recordedCaseId}`);
+
+    const syncNowRes = await nodeB.rpc('assets.syncNow', {});
+    assert.equal(syncNowRes.status, 200, `assets.syncNow failed: ${syncNowRes.text}`);
+    await waitFor(async () => {
+      const stB = await nodeB.rpc('state');
+      const casesB = stB.json?.data?.homeWorkspace?.contextOrchestration?.activeCases ?? [];
+      return casesB.some((c) => c.id === recordedCaseId && c.scope === 'e2e-repo');
+    }, `Case Law ${recordedCaseId} synced P2P from nodeA to nodeB`, 8000);
+
+    // Background Watch lifecycle over live DSH RPCs
+    const createWatchRes = await nodeA.rpc('watch.create', {
+      kind: 'schedule',
+      name: 'E2E Hygiene Check',
+      preset: 'workspace_hygiene',
+      intervalMs: 3_600_000,
+    });
+    assert.equal(createWatchRes.status, 200, `watch.create failed: ${createWatchRes.text}`);
+    const createdWatchId = createWatchRes.json.data.watchId;
+    const runWatchRes = await nodeA.rpc('watch.runNow', { watchId: createdWatchId });
+    assert.equal(runWatchRes.status, 200, `watch.runNow failed: ${runWatchRes.text}`);
+    assert.ok(typeof runWatchRes.json.data.digest === 'string' && runWatchRes.json.data.digest.length > 0);
+    const listWatchRes = await nodeA.rpc('watch.list', {});
+    assert.equal(listWatchRes.status, 200);
+    assert.ok(listWatchRes.json.data.watches.some((w) => w.watchId === createdWatchId));
+    const delWatchRes = await nodeA.rpc('watch.delete', { watchId: createdWatchId });
+    assert.equal(delWatchRes.status, 200);
 
     sseAbort.abort();
     await sseLoop;

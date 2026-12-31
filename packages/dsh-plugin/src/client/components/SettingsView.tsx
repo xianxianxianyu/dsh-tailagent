@@ -25,13 +25,18 @@ import type {
   PlaybookListResult,
   Room,
   RoomWorkspaceBindingView,
+  StudioWatchKind,
   TailAgentStateSnapshot,
   TaskRecord,
 } from '../../shared/api.ts';
+import {
+  readDesktopNotificationEnabled,
+  writeDesktopNotificationEnabled,
+} from '../studio/needs-you.ts';
 import type { TailAgentLocaleKey } from '../locales.ts';
 import type { TailAgentSettingsTab } from '../store.ts';
 import type { ConnectionStatus } from '../transport.ts';
-import { formatDurationMMSS, formatTemplate, isDiscoveredPeerMatched, isRoomGuestOnSelf } from '../utils.ts';
+import { formatDurationMMSS, formatShortTime, formatTemplate, isDiscoveredPeerMatched, isRoomGuestOnSelf } from '../utils.ts';
 import { FleetView } from './FleetView.tsx';
 
 interface SettingsViewProps {
@@ -43,6 +48,7 @@ interface SettingsViewProps {
   readonly fleet: FleetSnapshot | null;
   readonly connectionStatus: ConnectionStatus;
   readonly playbooks: PlaybookListResult | null;
+  readonly focusSection?: 'caselaw' | 'watches' | null;
   readonly t: (key: TailAgentLocaleKey, vars?: Readonly<Record<string, string | number>>) => string;
   readonly onSelectTab: (tab: TailAgentSettingsTab) => void;
   readonly onSelectRoom: (roomId: string) => void;
@@ -75,6 +81,18 @@ interface SettingsViewProps {
   readonly onInspectMergeStack: () => Promise<void>;
   readonly onExecuteTaskMerge: (taskId: string) => Promise<void>;
   readonly onExecuteMergeStack: () => Promise<void>;
+  readonly onSyncAssetsNow?: () => Promise<void>;
+  readonly onCreateWatch?: (input: {
+    readonly kind: StudioWatchKind;
+    readonly name: string;
+    readonly roomId?: string | null;
+    readonly taskId?: string | null;
+    readonly prRef?: string | null;
+    readonly preset?: 'workspace_hygiene' | null;
+  }) => Promise<void>;
+  readonly onToggleWatch?: (watchId: string, paused?: boolean) => Promise<void>;
+  readonly onDeleteWatch?: (watchId: string) => Promise<void>;
+  readonly onRunWatchNow?: (watchId: string) => Promise<void>;
   readonly onCopied: () => void;
 }
 
@@ -93,6 +111,7 @@ export function SettingsView({
   fleet,
   connectionStatus,
   playbooks,
+  focusSection = null,
   t,
   onSelectTab,
   onSelectRoom,
@@ -122,6 +141,11 @@ export function SettingsView({
   onInspectMergeStack,
   onExecuteTaskMerge,
   onExecuteMergeStack,
+  onSyncAssetsNow,
+  onCreateWatch,
+  onToggleWatch,
+  onDeleteWatch,
+  onRunWatchNow,
   onCopied,
 }: SettingsViewProps) {
   const [displayName, setDisplayName] = useState(snapshot?.self.displayName ?? '');
@@ -143,11 +167,29 @@ export function SettingsView({
   const [homeWsInput, setHomeWsInput] = useState(snapshot?.homeWorkspace?.path ?? '');
   const [savingHomeWs, setSavingHomeWs] = useState(false);
   const [savingHomeWsPolicy, setSavingHomeWsPolicy] = useState(false);
+  const [desktopNotifyEnabled, setDesktopNotifyEnabled] = useState<boolean>(() => readDesktopNotificationEnabled());
+  const [desktopNotifyDenied, setDesktopNotifyDenied] = useState(false);
   const [homeWsError, setHomeWsError] = useState<string | null>(null);
 
   const [pbFilter, setPbFilter] = useState('');
   const [tombstonesOpen, setTombstonesOpen] = useState(false);
+  const [caseLawOpen, setCaseLawOpen] = useState(false);
+  const [watchesOpen, setWatchesOpen] = useState(true);
+  const [syncingAssets, setSyncingAssets] = useState(false);
+  const [creatingWatch, setCreatingWatch] = useState(false);
+  const [watchKind, setWatchKind] = useState<StudioWatchKind>('pr_ci');
+  const [watchName, setWatchName] = useState('');
+  const [watchTarget, setWatchTarget] = useState('');
+  const [watchBusyId, setWatchBusyId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (focusSection === 'caselaw') {
+      setCaseLawOpen(true);
+    } else if (focusSection === 'watches') {
+      setWatchesOpen(true);
+    }
+  }, [focusSection]);
 
   useEffect(() => {
     if (!snapshot) return;
@@ -786,6 +828,351 @@ export function SettingsView({
                     }}
                   />
                 </div>
+              </div>
+
+              <div className="ta-home-ws-policy-row">
+                <div className="ta-home-ws-policy-copy">
+                  <span className="ta-home-ws-policy-label">{t('settings.desktopNotifyLabel')}</span>
+                  <span className="ta-home-ws-policy-hint" id="ta-desktop-notify-hint">
+                    {desktopNotifyDenied ? t('settings.desktopNotifyDenied') : t('settings.desktopNotifyHint')}
+                  </span>
+                </div>
+                <div data-testid="ta-desktop-notify-toggle">
+                  <Switch
+                    checked={desktopNotifyEnabled}
+                    label={t('settings.desktopNotifyLabel')}
+                    describedBy="ta-desktop-notify-hint"
+                    onChange={async (next) => {
+                      setDesktopNotifyDenied(false);
+                      if (next && typeof window !== 'undefined' && 'Notification' in window) {
+                        if (window.Notification.permission === 'default') {
+                          const perm = await window.Notification.requestPermission().catch(() => 'denied' as NotificationPermission);
+                          if (perm !== 'granted') {
+                            setDesktopNotifyDenied(true);
+                            writeDesktopNotificationEnabled(false);
+                            setDesktopNotifyEnabled(false);
+                            return;
+                          }
+                        } else if (window.Notification.permission === 'denied') {
+                          setDesktopNotifyDenied(true);
+                          writeDesktopNotificationEnabled(false);
+                          setDesktopNotifyEnabled(false);
+                          return;
+                        }
+                      }
+                      writeDesktopNotificationEnabled(next);
+                      setDesktopNotifyEnabled(next);
+                    }}
+                  />
+                </div>
+              </div>
+
+              {snapshot?.homeWorkspace?.contextOrchestration && (
+                <div className="ta-ctx-orch-section" data-testid="ta-context-orchestration">
+                  <div className="ta-ctx-orch-head">
+                    <span className="ta-home-ws-policy-label">{t('settings.ctxOrchTitle')}</span>
+                    <div className="ta-ctx-orch-head-right">
+                      {snapshot.homeWorkspace.contextOrchestration.promotionCandidateCount > 0 && (
+                        <span data-testid="ta-ctx-orch-promo-badge">
+                          <Tag tone="warning">
+                            {formatTemplate(t('settings.ctxOrchPromoBadge'), {
+                              count: snapshot.homeWorkspace.contextOrchestration.promotionCandidateCount,
+                            })}
+                          </Tag>
+                        </span>
+                      )}
+                      {snapshot.homeWorkspace.contextOrchestration.activeCases.length > 0 && (
+                        <button
+                          type="button"
+                          className="ta-ctx-orch-toggle"
+                          data-testid="ta-ctx-orch-toggle-cases"
+                          aria-expanded={caseLawOpen}
+                          onClick={() => setCaseLawOpen((prev) => !prev)}
+                        >
+                          <span>
+                            {caseLawOpen ? t('settings.ctxOrchHideCases') : t('settings.ctxOrchInspectCases')}
+                          </span>
+                          {caseLawOpen
+                            ? <IconChevronDownOutlineRegular size={12} />
+                            : <IconChevronRightOutlineRegular size={12} />}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="ta-ctx-orch-metrics" data-testid="ta-ctx-orch-metrics">
+                    <div className="ta-ctx-orch-metric">
+                      <span className="ta-ctx-orch-metric-label">{t('settings.ctxOrchL1Label')}</span>
+                      <span className="ta-ctx-orch-metric-value ta-mono" data-testid="ta-ctx-orch-l1">
+                        {formatTemplate(t('settings.ctxOrchL1Value'), {
+                          tokens: snapshot.homeWorkspace.contextOrchestration.constitutionTokens,
+                          budget: snapshot.homeWorkspace.contextOrchestration.constitutionBudget,
+                        })}
+                      </span>
+                    </div>
+                    <div className="ta-ctx-orch-metric">
+                      <span className="ta-ctx-orch-metric-label">{t('settings.ctxOrchL2Label')}</span>
+                      <span className="ta-ctx-orch-metric-value" data-testid="ta-ctx-orch-l2">
+                        {formatTemplate(t('settings.ctxOrchL2Value'), {
+                          count: snapshot.homeWorkspace.contextOrchestration.skillsCount,
+                        })}
+                      </span>
+                    </div>
+                    <div className="ta-ctx-orch-metric">
+                      <span className="ta-ctx-orch-metric-label">{t('settings.ctxOrchL3Label')}</span>
+                      <span className="ta-ctx-orch-metric-value" data-testid="ta-ctx-orch-l3">
+                        {formatTemplate(t('settings.ctxOrchL3Value'), {
+                          count: snapshot.homeWorkspace.contextOrchestration.activeCaseLawCount,
+                        })}
+                      </span>
+                    </div>
+                  </div>
+
+                  {snapshot.homeWorkspace.contextOrchestration.activeCases.length === 0 ? (
+                    <div className="ta-ctx-orch-empty">{t('settings.ctxOrchEmptyCases')}</div>
+                  ) : (
+                    caseLawOpen && (
+                      <div className="ta-ctx-orch-cases" data-testid="ta-ctx-orch-cases-list">
+                        {snapshot.homeWorkspace.contextOrchestration.activeCases.map((item) => (
+                          <article key={item.id} className="ta-ctx-case-row" data-testid={`ta-ctx-case-${item.id}`}>
+                            <div className="ta-ctx-case-head">
+                              <span className="ta-ctx-case-id">{item.id}</span>
+                              <Tag tone="neutral">{item.scope}</Tag>
+                              <span className="ta-ctx-case-hits">
+                                {formatTemplate(t('settings.ctxOrchHits'), { hits: item.hits })}
+                              </span>
+                              {item.promotionCandidate && (
+                                <Tag tone="warning">{t('settings.ctxOrchPromoTag')}</Tag>
+                              )}
+                            </div>
+                            <dl className="ta-ctx-case-fields">
+                              <div className="ta-ctx-case-field">
+                                <dt>{t('settings.ctxOrchFieldTrigger')}</dt>
+                                <dd>{item.trigger}</dd>
+                              </div>
+                              <div className="ta-ctx-case-field">
+                                <dt>{t('settings.ctxOrchFieldWrongMove')}</dt>
+                                <dd>{item.wrongMove}</dd>
+                              </div>
+                              <div className="ta-ctx-case-field">
+                                <dt>{t('settings.ctxOrchFieldRuling')}</dt>
+                                <dd>{item.ruling}</dd>
+                              </div>
+                              <div className="ta-ctx-case-field">
+                                <dt>{t('settings.ctxOrchFieldEvidence')}</dt>
+                                <dd>{item.evidence}</dd>
+                              </div>
+                            </dl>
+                          </article>
+                        ))}
+                      </div>
+                    )
+                  )}
+
+                  {/* Quiet 1-line Same-Account P2P Asset Sync status */}
+                  <div className="ta-asset-sync-row" data-testid="ta-asset-sync-row">
+                    <span className="ta-asset-sync-meta ta-tabular">
+                      {formatTemplate(t('assetSync.statusLine'), {
+                        peers: snapshot.assetSync?.connectedSameAccountPeers ?? 0,
+                        time: snapshot.assetSync?.lastSyncedAt
+                          ? formatShortTime(snapshot.assetSync.lastSyncedAt)
+                          : t('assetSync.never'),
+                      })}
+                    </span>
+                    {onSyncAssetsNow && (
+                      <button
+                        type="button"
+                        className="ta-asset-sync-btn"
+                        data-testid="ta-asset-sync-now-btn"
+                        disabled={syncingAssets}
+                        onClick={async () => {
+                          setSyncingAssets(true);
+                          try {
+                            await onSyncAssetsNow();
+                          } finally {
+                            setSyncingAssets(false);
+                          }
+                        }}
+                      >
+                        {syncingAssets ? t('assetSync.syncing') : t('assetSync.syncNow')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Collapsible Background Watches section (NO new top-level tabs!) */}
+              <div className="ta-watches-section" data-testid="ta-settings-watches">
+                <div className="ta-ctx-orch-head">
+                  <button
+                    type="button"
+                    className="ta-ctx-orch-toggle"
+                    data-testid="ta-watches-collapse-btn"
+                    aria-expanded={watchesOpen}
+                    onClick={() => setWatchesOpen((prev) => !prev)}
+                  >
+                    {watchesOpen ? <IconChevronDownOutlineRegular size={12} /> : <IconChevronRightOutlineRegular size={12} />}
+                    <span className="ta-home-ws-policy-label">{t('watches.title')}</span>
+                    <span className="ta-watches-count ta-tabular">{(snapshot?.studioWatches ?? []).length}</span>
+                  </button>
+                  {onCreateWatch && (
+                    <button
+                      type="button"
+                      className="ta-asset-sync-btn"
+                      data-testid="ta-watch-new-toggle-btn"
+                      onClick={() => {
+                        setWatchesOpen(true);
+                        setCreatingWatch((v) => !v);
+                      }}
+                    >
+                      + {t('watches.newBtn')}
+                    </button>
+                  )}
+                </div>
+
+                {watchesOpen && (
+                  <>
+                    {creatingWatch && onCreateWatch && (
+                      <div className="ta-watch-create-form" data-testid="ta-watch-create-form">
+                        <div className="ta-watch-kind-pills">
+                          {(['pr_ci', 'task_finish', 'schedule'] as const).map((k) => (
+                            <button
+                              key={k}
+                              type="button"
+                              className={`ta-ins-mode-chip${watchKind === k ? ' ta-active' : ''}`}
+                              onClick={() => setWatchKind(k)}
+                            >
+                              {k === 'pr_ci'
+                                ? t('watches.kindPrCi')
+                                : k === 'task_finish'
+                                  ? t('watches.kindTaskFinish')
+                                  : t('watches.kindSchedule')}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="ta-watch-form-row">
+                          <Input
+                            value={watchName}
+                            placeholder={t('watches.namePlaceholder')}
+                            onChange={(e) => setWatchName(e.target.value)}
+                          />
+                          {watchKind !== 'schedule' && (
+                            <Input
+                              value={watchTarget}
+                              placeholder={watchKind === 'pr_ci' ? t('watches.prPlaceholder') : t('watches.taskPlaceholder')}
+                              onChange={(e) => setWatchTarget(e.target.value)}
+                            />
+                          )}
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            disabled={!watchName.trim() || (watchKind !== 'schedule' && !watchTarget.trim())}
+                            onClick={async () => {
+                              await onCreateWatch({
+                                kind: watchKind,
+                                name: watchName.trim(),
+                                ...(activeRoom ? { roomId: activeRoom.roomId } : {}),
+                                ...(watchKind === 'pr_ci' ? { prRef: watchTarget.trim() } : {}),
+                                ...(watchKind === 'task_finish' ? { taskId: watchTarget.trim() } : {}),
+                                ...(watchKind === 'schedule' ? { preset: 'workspace_hygiene' as const } : {}),
+                              });
+                              setWatchName('');
+                              setWatchTarget('');
+                              setCreatingWatch(false);
+                            }}
+                          >
+                            {t('watches.createBtn')}
+                          </Button>
+                        </div>
+                        {watchKind === 'schedule' && (
+                          <div className="ta-home-ws-policy-hint">{t('watches.hygienePreset')}</div>
+                        )}
+                      </div>
+                    )}
+
+                    {(snapshot?.studioWatches ?? []).length === 0 ? (
+                      <div className="ta-ctx-orch-empty">{t('watches.empty')}</div>
+                    ) : (
+                      <div className="ta-watches-list" data-testid="ta-watches-list">
+                        {(snapshot?.studioWatches ?? []).map((w) => {
+                          const dotTone =
+                            w.status === 'active'
+                              ? 'ta-dot-green'
+                              : w.status === 'error' || w.status === 'triggered'
+                                ? 'ta-dot-amber'
+                                : 'ta-dot-muted';
+                          return (
+                            <div key={w.watchId} className="ta-watch-row" data-testid={`ta-watch-row-${w.watchId}`}>
+                              <div className="ta-watch-row-main">
+                                <div className="ta-watch-row-top">
+                                  <span className={`ta-ins-dot ${dotTone}`} aria-hidden="true" />
+                                  <span className="ta-watch-name">{w.name}</span>
+                                  <span className="ta-watch-kind-tag ta-mono">{w.kind}</span>
+                                </div>
+                                <div className="ta-watch-status-text">
+                                  {w.lastStatusText || (w.prRef ? w.prRef : w.taskId ? w.taskId : w.status)}
+                                </div>
+                              </div>
+                              <div className="ta-watch-row-actions">
+                                {onRunWatchNow && (
+                                  <button
+                                    type="button"
+                                    className="ta-ins-text-btn"
+                                    disabled={watchBusyId === w.watchId}
+                                    onClick={async () => {
+                                      setWatchBusyId(w.watchId);
+                                      try {
+                                        await onRunWatchNow(w.watchId);
+                                      } finally {
+                                        setWatchBusyId(null);
+                                      }
+                                    }}
+                                  >
+                                    {t('watches.runNow')}
+                                  </button>
+                                )}
+                                {onToggleWatch && (
+                                  <button
+                                    type="button"
+                                    className="ta-ins-text-btn"
+                                    disabled={watchBusyId === w.watchId}
+                                    onClick={async () => {
+                                      setWatchBusyId(w.watchId);
+                                      try {
+                                        await onToggleWatch(w.watchId, w.status === 'active');
+                                      } finally {
+                                        setWatchBusyId(null);
+                                      }
+                                    }}
+                                  >
+                                    {w.status === 'active' ? t('watches.pause') : t('watches.resume')}
+                                  </button>
+                                )}
+                                {onDeleteWatch && (
+                                  <button
+                                    type="button"
+                                    className="ta-ins-text-btn ta-watch-del-btn"
+                                    disabled={watchBusyId === w.watchId}
+                                    onClick={async () => {
+                                      setWatchBusyId(w.watchId);
+                                      try {
+                                        await onDeleteWatch(w.watchId);
+                                      } finally {
+                                        setWatchBusyId(null);
+                                      }
+                                    }}
+                                  >
+                                    {t('watches.delete')}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
             </section>
 

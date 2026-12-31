@@ -522,21 +522,23 @@ test('v0.8.3 Local Task Pool: 3 primitives, physical tasks/ ledger, warm reuse, 
     assert.ok(capturedSeed && capturedSeed.includes('Auth middleware refactor'));
 
     // 7. Turn cap rotation (20 turns -> rotated_turn_cap)
+    const fastExec = async (ctx) => ({ summary: `fast turn ${ctx.turnNumber}` });
     const capTask = await node.taskRun({
       taskId: 'lt_turn_cap',
       title: 'Long-running task',
       workDir: realRepo,
       mode: 'read',
       prompt: 'Seed task',
+      executor: fastExec,
     });
     assert.equal(capTask.ok, true);
     // Simulate 19 additional warm turns quickly
     for (let i = 0; i < 19; i += 1) {
-      const r = await node.taskRun({ taskId: 'lt_turn_cap', workDir: realRepo, mode: 'read', prompt: `turn ${i}` });
+      const r = await node.taskRun({ taskId: 'lt_turn_cap', workDir: realRepo, mode: 'read', prompt: `turn ${i}`, executor: fastExec });
       assert.equal(r.ok, true);
       assert.equal(r.reuseDecision, 'reused_warm');
     }
-    const turn21 = await node.taskRun({ taskId: 'lt_turn_cap', workDir: realRepo, mode: 'read', prompt: 'turn 21' });
+    const turn21 = await node.taskRun({ taskId: 'lt_turn_cap', workDir: realRepo, mode: 'read', prompt: 'turn 21', executor: fastExec });
     assert.equal(turn21.ok, true);
     assert.equal(turn21.reusedSession, false);
     assert.equal(turn21.reuseDecision, 'rotated_turn_cap');
@@ -544,7 +546,7 @@ test('v0.8.3 Local Task Pool: 3 primitives, physical tasks/ ledger, warm reuse, 
 
     // 8. Idle > 4h rotation -> rotated_stale
     fakeNow += 5 * 60 * 60 * 1000;
-    const staleRun = await node.taskRun({ taskId: 'lt_turn_cap', workDir: realRepo, mode: 'read', prompt: 'after 5h idle' });
+    const staleRun = await node.taskRun({ taskId: 'lt_turn_cap', workDir: realRepo, mode: 'read', prompt: 'after 5h idle', executor: fastExec });
     assert.equal(staleRun.ok, true);
     assert.equal(staleRun.reusedSession, false);
     assert.equal(staleRun.reuseDecision, 'rotated_stale');
@@ -556,7 +558,7 @@ test('v0.8.3 Local Task Pool: 3 primitives, physical tasks/ ledger, warm reuse, 
     assert.ok(inspected.markdown.includes('# Auth middleware refactor'));
     assert.equal(node.getHomeWorkspaceStatus().localTaskCount, 2);
 
-    // 10. All 7 symmetric Mouth tools register cleanly
+    // 10. All consolidated ToolKernel tools register cleanly
     const registeredToolNames = [];
     const fakeToolsCtx = {
       tools: {
@@ -569,15 +571,19 @@ test('v0.8.3 Local Task Pool: 3 primitives, physical tasks/ ledger, warm reuse, 
     const disposeTools = registerMouthTools(fakeToolsCtx, node);
     try {
       for (const expectedName of [
-        'tailagent_board_create',
-        'tailagent_board_post',
-        'tailagent_board_read',
-        'tailagent_board_close',
-        'tailagent_task_lookup',
-        'tailagent_task_run',
-        'tailagent_task_inspect',
+        'ta_workspace',
+        'ta_task',
+        'ta_session',
+        'ta_catalog',
+        'ta_caselaw',
+        'ta_memory',
+        'ta_brain_plan',
+        'ta_plan_execute',
+        'ta_room',
+        'ta_fleet_watch',
+        'ta_hand_progress',
       ]) {
-        assert.ok(registeredToolNames.includes(expectedName), `Missing Mouth tool ${expectedName}`);
+        assert.ok(registeredToolNames.includes(expectedName), `Missing ToolKernel tool ${expectedName}`);
       }
     } finally {
       disposeTools();

@@ -45,13 +45,14 @@ export function slugifyTaskBranchSegment(title: string, taskId: TaskId): string 
 
 export function deriveBranchName(playbookName: string, slug: string): string {
   const pb = playbookName.trim().toLowerCase();
+  const cleanSlug = slug.trim().replace(/^(?:fix|feat|refactor)-/i, '').replace(/^-+/, '') || slug.trim();
   if (pb === 'bug-fix' || pb === 'perf-issue' || pb === 'hillclimb') {
-    return `fix/${slug}`;
+    return `fix/${cleanSlug}`;
   }
   if (pb === 'refactoring') {
-    return `refactor/${slug}`;
+    return `refactor/${cleanSlug}`;
   }
-  return `feat/${slug}`;
+  return `feat/${cleanSlug}`;
 }
 
 export function deriveWorktreePath(mainRootPath: string, slug: string): string {

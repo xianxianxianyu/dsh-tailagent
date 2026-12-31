@@ -3,6 +3,8 @@ import type {
   AgentStatusEvent,
   AgentToolApprovalDecision,
   AgentWakeApprovalRecord,
+  AssetSyncStatus,
+  CaseLawRecord,
   DiscoveredLanInvite,
   FleetSnapshot,
   ForkRoomToLocalResult,
@@ -29,15 +31,26 @@ import type {
   RoomMessage,
   RoomWakeEpochRecord,
   RoomWorkspaceBindingView,
+  StudioWatchAlert,
+  StudioWatchKind,
+  StudioWatchRecord,
   TailAgentEvent,
   TailAgentStateSnapshot,
   TailnetMatchResponse,
+  TaskChangesResult,
+  TaskCleanupWorktreeResult,
   TaskDetail,
   TaskInspectResult,
+  TaskLandMode,
+  TaskLandResult,
+  TaskLiveTailResult,
   TaskMode,
   TaskPlanStepStatus,
   TaskRecord,
   TaskRevisionRecord,
+  TaskRuntimeTelemetry,
+  TaskSteerEntry,
+  UiCardSubmissionRecord,
   WorkspaceRecord,
 } from '../shared/api.ts';
 import { rpcCall, runEventStream, type ConnectionStatus } from './transport.ts';
@@ -77,6 +90,8 @@ export interface TailAgentClientState {
   readonly selectedTaskIdByRoom: Readonly<Record<string, string | null>>;
   readonly taskDetailById: Readonly<Record<string, TaskDetail>>;
   readonly taskPoolInspectById: Readonly<Record<string, TaskInspectResult>>;
+  readonly taskChangesById: Readonly<Record<string, TaskChangesResult>>;
+  readonly taskLiveTailById: Readonly<Record<string, TaskLiveTailResult>>;
   readonly boardTranscriptById: Readonly<Record<string, ReadBoardMessagesResult>>;
   readonly playbooks: PlaybookListResult | null;
   readonly playbookDetailByName: Readonly<Record<string, PlaybookDetail>>;
@@ -256,6 +271,8 @@ export class TailAgentClientStore {
     selectedTaskIdByRoom: {},
     taskDetailById: {},
     taskPoolInspectById: {},
+    taskChangesById: {},
+    taskLiveTailById: {},
     boardTranscriptById: {},
     playbooks: null,
     playbookDetailByName: {},
@@ -951,6 +968,63 @@ export class TailAgentClientStore {
                 ...snap.homeWorkspace,
                 localTaskCount: event.entries.length,
               },
+            },
+          });
+        }
+        return;
+
+      case 'task.telemetry':
+        if (snap) {
+          this.patch({
+            snapshot: {
+              ...snap,
+              taskTelemetryById: {
+                ...(snap.taskTelemetryById ?? {}),
+                [event.telemetry.taskId]: event.telemetry,
+              },
+            },
+          });
+        }
+        return;
+
+      case 'ui_card.submitted':
+        if (snap) {
+          const prevMap = snap.uiCardSubmissionsByRoom ?? {};
+          const prevList = prevMap[event.submission.roomId] ?? [];
+          const nextList = [
+            event.submission,
+            ...prevList.filter((item) => item.cardKey !== event.submission.cardKey),
+          ];
+          this.patch({
+            snapshot: {
+              ...snap,
+              uiCardSubmissionsByRoom: {
+                ...prevMap,
+                [event.submission.roomId]: nextList,
+              },
+            },
+          });
+        }
+        return;
+
+      case 'assets.synced':
+        if (snap) {
+          this.patch({
+            snapshot: {
+              ...snap,
+              assetSync: event.status,
+            },
+          });
+        }
+        return;
+
+      case 'watches.updated':
+        if (snap) {
+          this.patch({
+            snapshot: {
+              ...snap,
+              studioWatches: event.watches,
+              watchAlerts: event.alerts,
             },
           });
         }
@@ -1675,5 +1749,201 @@ export class TailAgentClientStore {
       },
     });
     return result;
+  };
+
+  loadTaskChanges = async (input: { readonly taskId: string; readonly peerId?: string }): Promise<TaskChangesResult> => {
+    const result = await rpcCall('task.changes', input, this.abort.signal);
+    const prev = this.state.getSnapshot();
+    this.patch({
+      taskChangesById: {
+        ...prev.taskChangesById,
+        [input.taskId]: result,
+      },
+    });
+    return result;
+  };
+
+  continueTaskWithFeedback = async (input: {
+    readonly taskId: string;
+    readonly message: string;
+    readonly filePath?: string;
+    readonly lineRef?: string;
+    readonly peerId?: string;
+  }): Promise<{ readonly ok: true; readonly taskId: string; readonly mode: 'local_pool' | 'room_task' | 'steered'; readonly summary: string }> => {
+    const res = await rpcCall('task.continueWithFeedback', input, this.abort.signal);
+    void this.refresh();
+    return res;
+  };
+
+  landTask = async (input: {
+    readonly taskId: string;
+    readonly mode: TaskLandMode;
+    readonly confirmed: boolean;
+    readonly strategy?: MergeStrategy;
+    readonly baseBranch?: string | null;
+    readonly prTitle?: string;
+    readonly prBody?: string;
+    readonly peerId?: string;
+  }): Promise<TaskLandResult> => {
+    const res = await rpcCall('task.land', input, this.abort.signal);
+    void this.refresh();
+    return res;
+  };
+
+  cleanupTaskWorktree = async (input: {
+    readonly taskId: string;
+    readonly force?: boolean;
+    readonly peerId?: string;
+  }): Promise<TaskCleanupWorktreeResult> => {
+    const res = await rpcCall('task.cleanupWorktree', input, this.abort.signal);
+    void this.refresh();
+    return res;
+  };
+
+  loadTaskLiveTail = async (input: {
+    readonly taskId: string;
+    readonly sinceSeq?: number;
+    readonly limit?: number;
+    readonly peerId?: string;
+  }): Promise<TaskLiveTailResult> => {
+    const result = await rpcCall('task.liveTail', input, this.abort.signal);
+    const prev = this.state.getSnapshot();
+    this.patch({
+      taskLiveTailById: {
+        ...prev.taskLiveTailById,
+        [input.taskId]: result,
+      },
+    });
+    return result;
+  };
+
+  steerTask = async (input: {
+    readonly taskId: string;
+    readonly message: string;
+    readonly peerId?: string;
+  }): Promise<{ readonly ok: true; readonly steer: TaskSteerEntry; readonly telemetry: TaskRuntimeTelemetry }> => {
+    const res = await rpcCall('task.steer', input, this.abort.signal);
+    const snap = this.state.getSnapshot().snapshot;
+    if (snap) {
+      this.patch({
+        snapshot: {
+          ...snap,
+          taskTelemetryById: {
+            ...(snap.taskTelemetryById ?? {}),
+            [res.telemetry.taskId]: res.telemetry,
+          },
+        },
+      });
+    }
+    return res;
+  };
+
+  submitUiCard = async (input: {
+    readonly roomId: string;
+    readonly messageId: string;
+    readonly cardIndex: number;
+    readonly summary: string;
+    readonly payloadJson?: string;
+  }): Promise<UiCardSubmissionRecord> => {
+    const rec = await rpcCall('room.uiCardSubmit', input, this.abort.signal);
+    const snap = this.state.getSnapshot().snapshot;
+    if (snap) {
+      const prevMap = snap.uiCardSubmissionsByRoom ?? {};
+      const prevList = prevMap[rec.roomId] ?? [];
+      this.patch({
+        snapshot: {
+          ...snap,
+          uiCardSubmissionsByRoom: {
+            ...prevMap,
+            [rec.roomId]: [rec, ...prevList.filter((item) => item.cardKey !== rec.cardKey)],
+          },
+        },
+      });
+    }
+    return rec;
+  };
+
+  executeDirectPlanAction = async (input: {
+    readonly action: 'execute' | 'cancel';
+    readonly planId: string;
+    readonly roomId: string;
+  }): Promise<{ readonly summary: string }> => {
+    if (input.action === 'execute') {
+      const res = await rpcCall('plan.execute', { planId: input.planId, roomId: input.roomId }, this.abort.signal);
+      return { summary: `Executed ${res.planId} -> ${res.taskId} (${res.placementOutcome})` };
+    }
+    await rpcCall('plan.cancel', { planId: input.planId, roomId: input.roomId }, this.abort.signal);
+    return { summary: `Cancelled ${input.planId}` };
+  };
+
+  syncAssetsNow = async (): Promise<AssetSyncStatus> => {
+    const status = await rpcCall('assets.syncNow', {}, this.abort.signal);
+    const snap = this.state.getSnapshot().snapshot;
+    if (snap) {
+      this.patch({ snapshot: { ...snap, assetSync: status } });
+    }
+    void this.refresh();
+    return status;
+  };
+
+  recordCaseLaw = async (input: {
+    readonly scope?: string;
+    readonly trigger: string;
+    readonly wrongMove: string;
+    readonly ruling: string;
+    readonly evidence: string;
+  }): Promise<CaseLawRecord> => {
+    const rec = await rpcCall('caseLaw.record', input, this.abort.signal);
+    await this.refresh();
+    return rec;
+  };
+
+  createStudioWatch = async (input: {
+    readonly kind: StudioWatchKind;
+    readonly name: string;
+    readonly roomId?: string | null;
+    readonly taskId?: string | null;
+    readonly workDir?: string | null;
+    readonly prRef?: string | null;
+    readonly intervalMs?: number;
+    readonly preset?: 'workspace_hygiene' | null;
+    readonly autoFixPrompt?: string | null;
+    readonly maxAttempts?: number;
+  }): Promise<StudioWatchRecord> => {
+    const watch = await rpcCall('watch.create', input, this.abort.signal);
+    await this.refresh();
+    return watch;
+  };
+
+  toggleStudioWatch = async (watchId: string, paused?: boolean): Promise<StudioWatchRecord> => {
+    const watch = await rpcCall(
+      'watch.toggle',
+      paused !== undefined ? { watchId, paused } : { watchId },
+      this.abort.signal,
+    );
+    await this.refresh();
+    return watch;
+  };
+
+  deleteStudioWatch = async (watchId: string): Promise<{ readonly ok: true; readonly watchId: string }> => {
+    const res = await rpcCall('watch.delete', { watchId }, this.abort.signal);
+    await this.refresh();
+    return res;
+  };
+
+  runStudioWatchNow = async (watchId: string): Promise<{
+    readonly watch: StudioWatchRecord;
+    readonly alert?: StudioWatchAlert;
+    readonly digest?: string;
+  }> => {
+    const res = await rpcCall('watch.runNow', { watchId }, this.abort.signal);
+    await this.refresh();
+    return res;
+  };
+
+  resolveStudioWatchAlert = async (alertId: string): Promise<{ readonly ok: boolean }> => {
+    const res = await rpcCall('watch.resolveAlert', { alertId }, this.abort.signal);
+    await this.refresh();
+    return res;
   };
 }

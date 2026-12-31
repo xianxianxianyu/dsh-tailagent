@@ -25,6 +25,7 @@ import {
   WAKE_SESSION_PREFIX,
 } from './tools.ts';
 import {
+  buildMouthEpochSystemPrompt,
   DEFAULT_AGENT_PRESET,
   DEFAULT_WAKE_EPOCH_IDLE_ROTATE_MS,
   DEFAULT_WAKE_EPOCH_TOKEN_BUDGET,
@@ -40,6 +41,7 @@ import {
 import { mountTailAgentWebUi } from './web-ui.ts';
 
 export {
+  buildMouthEpochSystemPrompt,
   classifySessionResumeError,
   createCordisDshHandExecutor,
   DEFAULT_DSH_SIDEBAR_WORKSPACE_TITLE,

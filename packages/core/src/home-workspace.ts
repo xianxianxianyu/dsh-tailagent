@@ -14,6 +14,13 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
+import { ensureCaseLawStructure, listCaseLaw } from './case-law.ts';
+import {
+  buildMouthConstitution,
+  estimateTokenCount,
+  MOUTH_CONSTITUTION_MAX_TOKENS,
+} from './mouth-constitution.ts';
+import { scanWorkspaceSkillsIndex } from './skills-index.ts';
 import {
   isRoomId,
   TailAgentError,
@@ -29,13 +36,24 @@ export const MAX_MEMORY_ENTRY_BYTES = 8 * 1024;
 export const MAX_ARTIFACT_BYTES = 512 * 1024;
 
 export const STARTER_AGENTS_MD = [
-  '# TailAgent Home Workspace',
+  '# TailAgent Mouth Constitution (Layer 1 · Epoch-Frozen)',
   '',
-  'This directory is the loadable local workspace for TailAgent Mouth sessions.',
-  '- Keep durable node-level notes in `memory/node.md` and per-room notes in `memory/rooms/<room>/MEMORY.md`.',
-  '- Store room deliverables and task specs under `memory/rooms/<room>/artifacts/`.',
-  '- Add reusable local skills under `skills/<skill-name>/SKILL.md` (loaded progressively on demand).',
-  '- Never store API keys, tokens, or private keys in memory files or artifacts.',
+  '## Hard Negative Boundaries',
+  '- Never edit project repo code or run shell commands directly from Mouth.',
+  '- Never mutate Brain technical `plan` fields; send constraint or architecture changes back to Brain for delta revision.',
+  '- Never paraphrase away verbatim user text when invoking Brain (`ContextEnvelope.verbatimUserMessages`).',
+  '- Never store API keys, tokens, or private keys in memory, case law, plans, or artifacts.',
+  '',
+  '## 3-Tier Triage',
+  '- Tier 0 (Q&A / status): answer directly with read-only tools; do not wake Brain.',
+  '- Tier 1 (clear follow-up on active/idle `taskId`): route straight via `tailagent_task_lookup` + `tailagent_task_run`.',
+  '- Tier 2 (new feature / multi-part / architectural change): build lossless `ContextEnvelope` -> `tailagent_brain_plan` -> show `Spec + Plan` + `ui-card` confirmation -> `tailagent_plan_execute`.',
+  '',
+  '## Workspace Layout',
+  '- `skills/<slug>/SKILL.md`: Layer 2 progressive-disclosure skills (1-line index for Mouth; full body mounted on demand for Brain/Hand).',
+  '- `memory/cases/`: Layer 3 scoped Case Law (`global.md`, `<repoSlug>.md`) loaded ONLY for Brain planning & blind review.',
+  '- `memory/node.md` & `memory/rooms/<room>/MEMORY.md`: pointer-referenced durable notes.',
+  '- `plans/` & `tasks/`: Brain dual-section `Spec + Plan` artifacts and local Task Pool ledgers.',
   '',
 ].join('\n');
 
@@ -263,7 +281,9 @@ export function ensureHomeWorkspaceStructure(homePath: string): string {
   mkdirSync(join(realHome, 'skills'), { recursive: true, mode: 0o700 });
   mkdirSync(join(realHome, 'memory', 'rooms'), { recursive: true, mode: 0o700 });
   mkdirSync(join(realHome, 'tasks'), { recursive: true, mode: 0o700 });
+  mkdirSync(join(realHome, 'plans'), { recursive: true, mode: 0o700 });
   mkdirSync(join(realHome, 'scratch'), { recursive: true, mode: 0o700 });
+  ensureCaseLawStructure(realHome);
 
   const agentsPath = join(realHome, 'AGENTS.md');
   if (!existsSync(agentsPath)) {
@@ -356,54 +376,11 @@ function readBoundedUtf8(filePath: string, maxBytes: number): string | null {
   }
 }
 
-function extractSkillOneLineSummary(skillContent: string): string {
-  const fmMatch = /^---\s*\n([\s\S]*?)\n---/.exec(skillContent);
-  if (fmMatch?.[1]) {
-    const descMatch = /^\s*description\s*:\s*(.+)$/m.exec(fmMatch[1]);
-    if (descMatch?.[1]) {
-      return descMatch[1].trim().replace(/^['"]|['"]$/g, '').slice(0, 140);
-    }
-  }
-  for (const rawLine of skillContent.split('\n')) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#') || line === '---') continue;
-    return line.slice(0, 140);
-  }
-  return 'Custom workspace skill';
-}
-
 function listWorkspaceSkillsIndex(homePath: string): readonly { readonly name: string; readonly summary: string }[] {
-  const skillsDir = join(homePath, 'skills');
-  if (!existsSync(skillsDir)) return [];
-  const out: { readonly name: string; readonly summary: string }[] = [];
-  try {
-    const entries = readdirSync(skillsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (entry.name.startsWith('.')) continue;
-      if (entry.isDirectory()) {
-        const skillMd = join(skillsDir, entry.name, 'SKILL.md');
-        if (existsSync(skillMd) && isPathConfinedWithin(skillsDir, skillMd)) {
-          const content = readBoundedUtf8(skillMd, 4096) ?? '';
-          out.push({ name: entry.name, summary: extractSkillOneLineSummary(content) });
-        } else {
-          out.push({ name: entry.name, summary: 'Custom workspace skill directory' });
-        }
-      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
-        const filePath = join(skillsDir, entry.name);
-        if (isPathConfinedWithin(skillsDir, filePath)) {
-          const content = readBoundedUtf8(filePath, 4096) ?? '';
-          out.push({
-            name: entry.name.replace(/\.md$/i, ''),
-            summary: extractSkillOneLineSummary(content),
-          });
-        }
-      }
-      if (out.length >= 64) break;
-    }
-  } catch {
-    return [];
-  }
-  return out;
+  return scanWorkspaceSkillsIndex(homePath).map((entry) => ({
+    name: entry.slug,
+    summary: entry.description,
+  }));
 }
 
 function listRoomArtifactNames(artifactsDir: string): readonly string[] {
@@ -429,6 +406,30 @@ function listRoomArtifactNames(artifactsDir: string): readonly string[] {
   };
   walk(artifactsDir, '');
   return out;
+}
+
+export function buildMouthEpochPointers(
+  homePath: string,
+  roomId: RoomId,
+  roomName?: string,
+): string {
+  const realHome = ensureHomeWorkspaceStructure(homePath);
+  const existingRoomDir = findExistingRoomHomeDir(realHome, roomId);
+  const safeSize = (p: string): number => {
+    try {
+      const st = statSync(p);
+      return st.isFile() ? st.size : 0;
+    } catch {
+      return 0;
+    }
+  };
+  const nodeBytes = safeSize(join(realHome, 'memory', 'node.md'));
+  const roomBytes = existingRoomDir ? safeSize(join(existingRoomDir, 'MEMORY.md')) : 0;
+  const artifacts = existingRoomDir
+    ? listRoomArtifactNames(join(existingRoomDir, 'artifacts'))
+    : [];
+  const label = roomName?.trim() ? `#${roomName.trim()}` : roomId;
+  return `[Home: ${realHome} | room=${label} | node.md=${nodeBytes}B | MEMORY.md=${roomBytes}B | artifacts=${artifacts.length} — pull via ta_memory(read) & ta_workspace(list)]`;
 }
 
 export function readHomeWorkspaceMemorySnapshot(
@@ -615,7 +616,15 @@ export function inspectHomeWorkspaceStatus(input: {
     }
   }
 
-  const skillCount = exists ? listWorkspaceSkillsIndex(canonicalCurrent).length : 0;
+  const indexedSkills = exists ? scanWorkspaceSkillsIndex(canonicalCurrent) : [];
+  const skillCount = indexedSkills.length;
+  const activeCases = exists ? listCaseLaw({ homePath: canonicalCurrent, status: 'active' }) : [];
+  const promotionCandidateCount = activeCases.filter((c) => c.promotionCandidate).length;
+  const constitutionText = buildMouthConstitution({
+    agentHandle: 'agent',
+    skillsIndex: indexedSkills,
+  });
+  const constitutionTokens = estimateTokenCount(constitutionText);
 
   let localTaskCount = 0;
   const tasksRoot = join(canonicalCurrent, 'tasks');
@@ -655,5 +664,14 @@ export function inspectHomeWorkspaceStatus(input: {
     autoApproveBoundWorkspaceFiles: input.autoApproveBoundWorkspaceFiles,
     syncHomeWorkspaceToDshSidebar: input.syncHomeWorkspaceToDshSidebar ?? true,
     dshSidebarWorkspaceId: input.dshSidebarWorkspaceId ?? null,
+    contextOrchestration: {
+      constitutionTokens,
+      constitutionBudget: MOUTH_CONSTITUTION_MAX_TOKENS,
+      epochFrozen: true,
+      skillsCount: skillCount,
+      activeCaseLawCount: activeCases.length,
+      promotionCandidateCount,
+      activeCases,
+    },
   };
 }

@@ -189,8 +189,8 @@ test('v0.3.2 default timeouts are disabled (0), ask_user_question is denied, and
       chainId: trigger.chainId,
       signal: new AbortController().signal,
     });
-    assert.match(prompt, /Do NOT call `ask_user_question`/);
-    assert.match(prompt, /ask directly in your normal reply text/i);
+    assert.match(prompt, /NEVER call `tailagent_room_send` or `ask_user_question`/);
+    assert.match(prompt, /Reply in assistant text/i);
 
     let cancelCalls = 0;
     const fake = makeFakeContext({
@@ -244,7 +244,11 @@ test('v0.3.2 default timeouts are disabled (0), ask_user_question is denied, and
     });
 
     assert.equal(cancelCalls, 0);
-    assert.deepEqual(fake.restrictedHistory, [{ deny: ['tailagent_room_send', 'ask_user_question'] }]);
+    assert.equal(fake.restrictedHistory.length, 1);
+    assert.ok(fake.restrictedHistory[0].deny.includes('tailagent_room_send'));
+    assert.ok(fake.restrictedHistory[0].deny.includes('ask_user_question'));
+    assert.ok(fake.restrictedHistory[0].deny.includes('bash'));
+    assert.ok(fake.restrictedHistory[0].deny.includes('write_file'));
     const reply = node.getRoomMessages(room.roomId).find((m) => m.senderKind === 'agent');
     assert.ok(reply);
     assert.equal(reply.content, 'Finished cleanly with no artificial kill.');

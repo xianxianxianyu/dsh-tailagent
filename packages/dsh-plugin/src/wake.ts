@@ -10,9 +10,13 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { SessionId } from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-tools';
 import {
+  buildMouthConstitution,
+  buildMouthToolDenyList,
   formatRoomWakeSessionId,
+  isMouthToolAllowed,
   isPathConfinedWithin,
   isRecord,
+  MOUTH_CONSTITUTION_MAX_TOKENS,
   parseApprovalId,
   SAFE_INLINE_IMAGE_MIME_TYPES,
   sanitizeAgentExecutionTrace,
@@ -30,6 +34,7 @@ import {
   type RoomMessage,
   type RoomWakeEpochRecord,
   type TailAgentNode,
+  type WorkspaceSkillIndexEntry,
 } from '@tailagent/core';
 import { classifySessionResumeError } from './session-errors.ts';
 
@@ -64,24 +69,17 @@ interface ApprovalRequestLike {
 
 const AUTO_APPROVABLE_FILE_TOOLS = new Set<string>([
   'read_file',
-  'write_file',
-  'edit_file',
-  'apply_patch',
-  'create_file',
   'list_dir',
   'list_directory',
   'view_file',
-  'replace_file_content',
-  'multi_replace_file_content',
   'read',
-  'write',
-  'edit',
   'ls',
   'glob',
   'grep',
 ]);
 
-const FORBIDDEN_AUTO_APPROVE_TOOL_PATTERN = /(?:bash|shell|exec|cmd|pwsh|powershell|terminal|command|fetch|http|curl|net|web)/i;
+const FORBIDDEN_AUTO_APPROVE_TOOL_PATTERN =
+  /(?:bash|shell|exec|cmd|pwsh|powershell|terminal|command|fetch|http|curl|net|web|write|edit|patch|delete|remove|create_file|replace_file)/i;
 
 function parseRawToolArgs(rawArgs: unknown): unknown {
   if (typeof rawArgs === 'string') {
@@ -379,6 +377,7 @@ interface CachedWakeHandle {
   readonly sessionId: string;
   readonly epoch: number;
   readonly handle: AgentHandle;
+  readonly hasSystemPromptSection: boolean;
   idleTimer: NodeJS.Timeout | null;
 }
 
@@ -386,6 +385,7 @@ interface HandleResolution {
   readonly handle: AgentHandle;
   readonly epochRecord: RoomWakeEpochRecord;
   readonly healedFromLockConflict: boolean;
+  readonly hasSystemPromptSection: boolean;
 }
 
 export function resolveMouthWorkspaceLayout(
@@ -650,6 +650,30 @@ function formatAttachmentBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+export function buildMouthEpochSystemPrompt(options: {
+  readonly agentHandle: string;
+  readonly skillsIndex?: readonly WorkspaceSkillIndexEntry[];
+}): string {
+  return buildMouthConstitution({
+    agentHandle: options.agentHandle,
+    ...(options.skillsIndex ? { skillsIndex: options.skillsIndex } : {}),
+  });
+}
+
+function foldHandExecutionSummary(content: string): string {
+  const completed = /^\*\*Task Completed\*\*:\s*([^\n]+)/.exec(content.trim());
+  if (completed?.[1]) {
+    const brMatch = /Branch:\s*`([^`]+)`/.exec(content);
+    const br = brMatch?.[1] ? ` · ${brMatch[1]}` : '';
+    return `Task Completed: ${truncateText(completed[1], 100)}${br} (call ta_task get/diff for details)`;
+  }
+  const failed = /^\*\*Task Failed\*\*:\s*([^\n]+)/.exec(content.trim());
+  if (failed?.[1]) {
+    return `Task Failed: ${truncateText(failed[1], 100)} (call ta_task get/tail for details)`;
+  }
+  return content;
+}
+
 export function formatWakePrompt(
   request: AgentWakeRequest,
   context?: {
@@ -664,6 +688,8 @@ export function formatWakePrompt(
     readonly epochCarryover?: EpochCarryoverContext;
     readonly frozenMemoryMd?: string | null;
     readonly extraDirs?: readonly string[];
+    readonly skillsIndex?: readonly WorkspaceSkillIndexEntry[];
+    readonly includeConstitution?: boolean;
   },
 ): string {
   const selfHandle = request.targetAgent.handle;
@@ -678,7 +704,10 @@ export function formatWakePrompt(
     const attSuffix = msg.attachments && msg.attachments.length > 0
       ? ` [attachments: ${msg.attachments.map((a) => a.name).join(', ')}]`
       : '';
-    return `[seq=${msg.seq} hop=${msg.hop}/${msg.maxHops}] ${tag}: ${msg.content}${attSuffix}`;
+    const displayContent = msg.senderKind === 'agent'
+      ? foldHandExecutionSummary(msg.content)
+      : msg.content;
+    return `[seq=${msg.seq} hop=${msg.hop}/${msg.maxHops}] ${tag}: ${displayContent}${attSuffix}`;
   });
 
   const carryoverLines: string[] = [];
@@ -749,24 +778,28 @@ export function formatWakePrompt(
     memoryLines.push('', 'Additional accessible room directories:', ...context.extraDirs.map((d) => `- ${d}`));
   }
 
+  const includeConstitution = context?.includeConstitution !== false;
+  const constitutionBlock = includeConstitution
+    ? [
+        '',
+        buildMouthEpochSystemPrompt({
+          agentHandle: selfHandle,
+          ...(context?.skillsIndex ? { skillsIndex: context.skillsIndex } : {}),
+        }),
+      ]
+    : [];
+
   return [
     `[TailAgent Room: ${request.room.name} | id=${request.room.roomId} | hop=${request.hop}/${request.maxHops}]`,
     `You are @${selfHandle} (Agent).`,
     `Agents in room: ${agents}`,
+    ...constitutionBlock,
     ...memoryLines,
     ...wsLines,
     ...carryoverLines,
     'Unread delta messages since your last turn:',
     ...lines,
     ...attachmentLines,
-    '',
-    'Instructions:',
-    `- Reply directly with your final assistant message text — TailAgent automatically posts your final reply to the room as @${selfHandle} (Agent).`,
-    '- Do NOT call `tailagent_room_send` (it is disabled inside wake sessions because it posts as the human user). Use `tailagent_room_read` only if you need older history.',
-    '- Do NOT call `ask_user_question` (it is disabled inside room wake sessions). If you need clarification or confirmation from the human, ask directly in your normal reply text.',
-    `- Do NOT @mention your own handle (@${selfHandle}). Only include another agent's @handle if you intentionally want to wake them for the next turn; omit @mentions to conclude cleanly.`,
-    '- Personal Swarm & Task Pool rule: in Primary Chat, prompts without @mentions wake the local machine; @peer mentions target that peer directly. For multi-machine background collaboration, use `tailagent_board_create` / `tailagent_board_post` / `tailagent_board_read` / `tailagent_board_close` (respecting callDepth < 3 and closing only when linked tasks finish). Before executing repo work locally, call `tailagent_task_lookup` then `tailagent_task_run` (or `tailagent_task_inspect`) to safely reuse warm `workSession`s without flock collisions.',
-    '- Mouth Task Drafting rule: when asked to plan, draft, or revise a task, inspect `tailagent_playbook_list` / `tailagent_playbook_get` and `tailagent_workspace_list`, then call `tailagent_task_draft` or `tailagent_task_revise`. Write Goal, Playbook, Target Project/Workspace, Acceptance Criteria, and Constraints cleanly WITHOUT fabricating unverified source file paths or symbol internals; ask the human to review and click Confirm & Dispatch in the Task Panel.',
   ].join('\n');
 }
 
@@ -1227,7 +1260,12 @@ export class DshAgentWakeBridge {
         needsEpochBackfill = true;
       }
 
-      const resolvedHandle = await this.getOrCreateHandle(roomId, epochRecord, request.triggerMessage.seq);
+      const resolvedHandle = await this.getOrCreateHandle(
+        roomId,
+        epochRecord,
+        request.triggerMessage.seq,
+        agentHandle,
+      );
       const handle = resolvedHandle.handle;
       epochRecord = resolvedHandle.epochRecord;
       if (resolvedHandle.healedFromLockConflict) {
@@ -1275,29 +1313,6 @@ export class DshAgentWakeBridge {
       const sessionId = String(agent.id);
       registeredSessionId = sessionId;
       await this.applyMouthModelToHandle(handle);
-      let boundWorkspaces:
-        | {
-            readonly workspaceId: string;
-            readonly projectName: string;
-            readonly kind: string;
-            readonly branch: string | null;
-            readonly isDefault: boolean;
-          }[]
-        | undefined;
-      try {
-        const wsList = this.node.listRoomWorkspaces(roomId);
-        if (wsList.length > 0) {
-          boundWorkspaces = wsList.map((b) => ({
-            workspaceId: b.workspaceId,
-            projectName: b.projectName,
-            kind: b.workspace.kind,
-            branch: b.workspace.branch,
-            isDefault: b.isDefault,
-          }));
-        }
-      } catch {
-        boundWorkspaces = undefined;
-      }
       const materializedAttachments: MaterializedWakeAttachment[] = [];
       if (typeof this.node.materializeMessageAttachments === 'function') {
         const messagesWithAttachments = new Map<string, typeof request.triggerMessage>();
@@ -1336,17 +1351,23 @@ export class DshAgentWakeBridge {
       }
 
       const frozenMemoryForPrompt = isFirstTurnOfEpoch ? (epochRecord.frozenMemoryMd ?? undefined) : undefined;
+      const skillsIndexForEpoch =
+        isFirstTurnOfEpoch && !resolvedHandle.hasSystemPromptSection && typeof this.node.scanWorkspaceSkillsIndex === 'function'
+          ? this.node.scanWorkspaceSkillsIndex()
+          : undefined;
       const promptText = formatWakePrompt(
         request,
-        boundWorkspaces || materializedAttachments.length > 0 || epochCarryover || frozenMemoryForPrompt || workspaceLayout.extraDirs.length > 0
-          ? {
-              ...(boundWorkspaces ? { boundWorkspaces } : {}),
-              ...(materializedAttachments.length > 0 ? { materializedAttachments } : {}),
-              ...(epochCarryover ? { epochCarryover } : {}),
-              ...(frozenMemoryForPrompt ? { frozenMemoryMd: frozenMemoryForPrompt } : {}),
-              ...(workspaceLayout.extraDirs.length > 0 ? { extraDirs: workspaceLayout.extraDirs } : {}),
-            }
-          : undefined,
+        {
+          // Mutable workspace lists stay out of prompt text to preserve KV-cache prefix stability;
+          // Mouth pulls live workspace/worktree state on demand via `ta_workspace(list)`.
+          ...(materializedAttachments.length > 0 ? { materializedAttachments } : {}),
+          ...(epochCarryover ? { epochCarryover } : {}),
+          ...(frozenMemoryForPrompt ? { frozenMemoryMd: frozenMemoryForPrompt } : {}),
+          ...(skillsIndexForEpoch && skillsIndexForEpoch.length > 0 ? { skillsIndex: skillsIndexForEpoch } : {}),
+          // Mount Constitution strictly ONCE: in systemPrompt `.section()` when supported,
+          // falling back to Turn 1 inline ONLY in lightweight mocks without systemPrompt.section().
+          includeConstitution: isFirstTurnOfEpoch && !resolvedHandle.hasSystemPromptSection,
+        },
       );
 
       const imageBlocks: { type: 'image'; attachment: unknown }[] = [];
@@ -2038,24 +2059,42 @@ export class DshAgentWakeBridge {
     }
   }
 
-  private async resolveCodingPresetId(presets: AgentPresetRegistryLike | undefined): Promise<string | undefined> {
+  private async resolveCodingPresetId(
+    presets: AgentPresetRegistryLike | undefined,
+    purpose: 'mouth' | 'fork' = 'fork',
+  ): Promise<string | undefined> {
     if (!presets) return undefined;
-    const targetPreset = this.mouthPreset || this.agentPreset;
-    try {
-      return (await presets.resolve(targetPreset)).id;
-    } catch (err) {
-      this.ctx.logger.warn('TailAgent requested agentPreset unavailable, falling back to default', {
-        requestedPreset: targetPreset,
-        error: err instanceof Error ? err.message : String(err),
-      });
+    // Mouth skips preset mounting by default so host bloat (`dsh-cua`, `cua_run_code`,
+    // duplicate `AGENTS.md`, `dsh-tool-skill`, `time-context`) never enters Mouth context.
+    // An explicit `mouthPreset` opt-in still mounts that preset cleanly.
+    if (purpose === 'mouth') {
+      if (!this.mouthPreset) return undefined;
       try {
-        return (await presets.resolve(undefined)).id;
-      } catch (fallbackErr) {
-        this.ctx.logger.warn('TailAgent default agentPreset resolution failed', {
-          error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+        return (await presets.resolve(this.mouthPreset)).id;
+      } catch (err) {
+        this.ctx.logger.warn('TailAgent requested mouthPreset unavailable; running preset-free Mouth', {
+          requestedPreset: this.mouthPreset,
+          error: err instanceof Error ? err.message : String(err),
         });
         return undefined;
       }
+    }
+    try {
+      return (await presets.resolve(this.agentPreset)).id;
+    } catch (err) {
+      this.ctx.logger.debug('TailAgent preset candidate unavailable', {
+        requestedPreset: this.agentPreset,
+        purpose,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    try {
+      return (await presets.resolve(undefined)).id;
+    } catch (fallbackErr) {
+      this.ctx.logger.warn('TailAgent default agentPreset resolution failed', {
+        error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+      });
+      return undefined;
     }
   }
 
@@ -2148,12 +2187,18 @@ export class DshAgentWakeBridge {
     roomId: RoomId,
     initialEpoch: RoomWakeEpochRecord,
     triggerSeq: number,
+    agentHandle = 'agent',
   ): Promise<HandleResolution> {
     const existing = this.handles.get(roomId);
     if (existing) {
       if (existing.epoch === initialEpoch.epoch && existing.sessionId === initialEpoch.sessionId) {
         this.clearIdleDisposeTimer(existing);
-        return { handle: existing.handle, epochRecord: initialEpoch, healedFromLockConflict: false };
+        return {
+          handle: existing.handle,
+          epochRecord: initialEpoch,
+          healedFromLockConflict: false,
+          hasSystemPromptSection: existing.hasSystemPromptSection,
+        };
       }
       await this.disposeRoomHandle(roomId, 'epoch_mismatch');
     }
@@ -2161,7 +2206,12 @@ export class DshAgentWakeBridge {
     const inflight = this.creating.get(roomId);
     if (inflight) {
       const res = await inflight;
-      return { handle: res.handle, epochRecord: res.epochRecord, healedFromLockConflict: false };
+      return {
+        handle: res.handle,
+        epochRecord: res.epochRecord,
+        healedFromLockConflict: false,
+        hasSystemPromptSection: res.hasSystemPromptSection,
+      };
     }
 
     let targetEpoch = initialEpoch;
@@ -2177,9 +2227,18 @@ export class DshAgentWakeBridge {
 
     const promise = (async (): Promise<HandleResolution> => {
       const presets = getOptionalAgentPresets(this.ctx);
-      const resolvedPresetId = await this.resolveCodingPresetId(presets);
+      const resolvedPresetId = await this.resolveCodingPresetId(presets, 'mouth');
       const resolvedCwd = resolveMouthSessionCwd(this.node, roomId);
 
+      const frozenSkillsIndex = typeof this.node.scanWorkspaceSkillsIndex === 'function'
+        ? this.node.scanWorkspaceSkillsIndex()
+        : [];
+      const frozenConstitutionText = buildMouthEpochSystemPrompt({
+        agentHandle,
+        ...(frozenSkillsIndex.length > 0 ? { skillsIndex: frozenSkillsIndex } : {}),
+      });
+
+      let hasSystemPromptSection = false;
       const setup: AgentSetup = async (agentCtx) => {
         try {
           if (typeof installModelSelection === 'function') {
@@ -2191,7 +2250,115 @@ export class DshAgentWakeBridge {
         if (presets && resolvedPresetId) {
           await presets.mount(agentCtx, resolvedPresetId);
         }
-        agentCtx.get('tools')?.restrict({ deny: ['tailagent_room_send', 'ask_user_question'] });
+
+        // Layer 1: Mount byte-identical Epoch-frozen Constitution via DSH's real `.section()` API
+        // and suppress bogus host runtime-context (e.g. `workspace-write`).
+        const sysPromptSvc = (agentCtx as unknown as { get(name: string): unknown }).get('systemPrompt') as
+          | {
+              section?: (section: {
+                readonly name: string;
+                readonly order: number;
+                readonly text: string;
+                readonly complete?: boolean;
+                readonly interpolate?: boolean;
+              }) => (() => void) | void;
+              suppressRuntimeContext?: () => void;
+            }
+          | undefined;
+        if (sysPromptSvc && typeof sysPromptSvc.suppressRuntimeContext === 'function') {
+          try {
+            sysPromptSvc.suppressRuntimeContext();
+          } catch {
+            // Non-fatal in mock runtimes.
+          }
+        }
+        if (sysPromptSvc && typeof sysPromptSvc.section === 'function') {
+          try {
+            sysPromptSvc.section({
+              name: 'tailagent-mouth-constitution',
+              order: 10,
+              text: frozenConstitutionText,
+              complete: !resolvedPresetId,
+              interpolate: false,
+            });
+            hasSystemPromptSection = true;
+          } catch {
+            hasSystemPromptSection = false;
+          }
+        }
+
+        // Layer 0: Physical Tool Boundary — install a strict allowlist root registry on `agentCtx`
+        // (blocking even host tools like `cua_run_code` attached AFTER setup() by `dsh-cua`),
+        // plus `restrict()` and monotonic `guard()` as defense-in-depth.
+        const toolsSvc = agentCtx.get('tools') as
+          | {
+              getAll?: () => readonly { readonly name: string }[];
+              setRoot?: (registry: {
+                register: (def: { readonly name: string }) => () => void;
+                include: (source: {
+                  get: (name: string, scope?: unknown) => unknown;
+                  getAll: (scope?: unknown) => readonly { readonly name: string }[];
+                }) => () => void;
+                get: (name: string, scope?: unknown) => unknown;
+                getAll: (scope?: unknown) => readonly { readonly name: string }[];
+              }) => (() => void) | void;
+              restrict?: (filter: { readonly deny?: readonly string[] }) => (() => void) | void;
+              guard?: (
+                fn: (exec: { readonly name?: string; readonly tool?: { readonly name?: string } }) => { readonly reason: string } | string | undefined,
+              ) => (() => void) | void;
+            }
+          | undefined;
+        if (toolsSvc && typeof toolsSvc.setRoot === 'function' && !resolvedPresetId) {
+          try {
+            let upstream: {
+              get: (name: string, scope?: unknown) => unknown;
+              getAll: (scope?: unknown) => readonly { readonly name: string }[];
+            } | undefined;
+            toolsSvc.setRoot({
+              register: () => () => {},
+              include: (source) => {
+                upstream = source;
+                return () => {
+                  if (upstream === source) upstream = undefined;
+                };
+              },
+              get: (name, scope) => (isMouthToolAllowed(name) ? upstream?.get(name, scope) : undefined),
+              getAll: (scope) => (upstream ? upstream.getAll(scope).filter((t) => isMouthToolAllowed(t.name)) : []),
+            });
+          } catch {
+            // Fall through to restrict() + guard() if a root is already installed on this scope.
+          }
+        }
+        let inheritedNames: string[] | undefined;
+        if (toolsSvc && typeof toolsSvc.getAll === 'function') {
+          try {
+            inheritedNames = toolsSvc.getAll().map((t) => t.name);
+          } catch {
+            inheritedNames = undefined;
+          }
+        }
+        if (toolsSvc && typeof toolsSvc.restrict === 'function') {
+          const fullDeny = buildMouthToolDenyList(inheritedNames);
+          const effectiveDeny = inheritedNames
+            ? fullDeny.filter((name) => inheritedNames!.includes(name))
+            : fullDeny;
+          if (effectiveDeny.length > 0) {
+            toolsSvc.restrict({ deny: [...effectiveDeny] });
+          }
+        }
+        if (toolsSvc && typeof toolsSvc.guard === 'function') {
+          toolsSvc.guard((exec) => {
+            const toolName = typeof exec.name === 'string'
+              ? exec.name
+              : (typeof exec.tool?.name === 'string' ? exec.tool.name : '');
+            if (!isMouthToolAllowed(toolName)) {
+              return {
+                reason: `Layer 0 Mouth Tool Boundary: "${toolName}" is not permitted in Mouth wake sessions (budget <= ${MOUTH_CONSTITUTION_MAX_TOKENS} tok). Delegate code/shell execution via Brain/Hand tools.`,
+              };
+            }
+            return undefined;
+          });
+        }
         this.registerApprovalListener(agentCtx);
       };
 
@@ -2265,10 +2432,11 @@ export class DshAgentWakeBridge {
         sessionId: targetEpoch.sessionId,
         epoch: targetEpoch.epoch,
         handle,
+        hasSystemPromptSection,
         idleTimer: null,
       });
       this.creating.delete(roomId);
-      return { handle, epochRecord: targetEpoch, healedFromLockConflict };
+      return { handle, epochRecord: targetEpoch, healedFromLockConflict, hasSystemPromptSection };
     })().catch((err) => {
       this.creating.delete(roomId);
       throw err;

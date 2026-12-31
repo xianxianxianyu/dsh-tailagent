@@ -321,18 +321,29 @@ export interface AgyPrintArgsSpec {
   readonly externalConvId?: string;
   readonly jsonSchema?: string;
   readonly timeoutSeconds?: number;
-  readonly prompt: string;
+  readonly addDirs?: readonly string[];
+  readonly prompt?: string;
 }
 
 /**
- * Builds verified `agy` CLI print-mode arguments:
+ * Formats a prompt as the single NDJSON `user` event accepted by
+ * `agy --input-format stream-json --output-format stream-json` (verified on agy 1.6.5).
+ */
+export function formatAgyStreamInputMessage(prompt: string): string {
+  return `${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`;
+}
+
+/**
+ * Builds verified `agy` CLI streaming-JSON arguments:
  * - Never emits `--server` (fails in non-interactive print mode with RC=1).
  * - Never emits `--disable-slash-commands` with `--mode plan` (disables plan mode).
  * - Never emits `--dangerously-skip-permissions` when `mode === 'plan'`.
- * - Always places `--print=<prompt>` last using `=` so prompts beginning with `-` stay literal.
+ * - Uses `--input-format stream-json` so large prompts flow over stdin NDJSON (never OS argv).
  */
 export function buildAgyPrintArgs(spec: AgyPrintArgsSpec): string[] {
   const args: string[] = [
+    '--input-format',
+    'stream-json',
     '--output-format',
     'stream-json',
     '--model',
@@ -349,6 +360,14 @@ export function buildAgyPrintArgs(spec: AgyPrintArgsSpec): string[] {
   if (spec.externalConvId?.trim()) {
     args.push('--resume', spec.externalConvId.trim());
   }
+  if (spec.addDirs) {
+    for (const rawDir of spec.addDirs) {
+      const dir = rawDir.trim();
+      if (dir) {
+        args.push('--add-dir', dir);
+      }
+    }
+  }
   if (spec.jsonSchema?.trim()) {
     args.push('--json-schema', spec.jsonSchema.trim());
   }
@@ -356,6 +375,5 @@ export function buildAgyPrintArgs(spec: AgyPrintArgsSpec): string[] {
     ? Math.max(0, Math.floor(spec.timeoutSeconds))
     : 0;
   args.push('--print-timeout', `${timeoutSecs}s`);
-  args.push(`--print=${spec.prompt}`);
   return args;
 }

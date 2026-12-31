@@ -50,6 +50,7 @@ import {
   type RoomMember,
   type RoomMessage,
   type RoomTombstone,
+  type UiCardSubmissionRecord,
 } from './types.ts';
 
 export function makeAccountHumanMemberId(accountKey: string): MemberId {
@@ -188,6 +189,7 @@ export interface RoomEventCallbacks {
   readonly onRoomGuestRevoked?: (roomId: RoomId, peerId: PeerId, reason: string) => void;
   readonly onGuestPromotedByHost?: (roomId: RoomId, hostPeer: WsPromotedHostPeer) => void;
   readonly onBoardClosed?: (event: { readonly roomId: RoomId; readonly summary: string; readonly closedAt: number }) => void;
+  readonly onUiCardSubmitted?: (submission: UiCardSubmissionRecord) => void;
 }
 
 const STALE_AGENT_STATUS_MS = 60 * 60_000;
@@ -915,6 +917,78 @@ export class RoomEngine {
     void closedAt;
   }
 
+  private broadcastUiCardSubmission(
+    room: Room,
+    submission: UiCardSubmissionRecord,
+    excludePeerId?: PeerId,
+  ): void {
+    const frame = { type: 'ui_card.submitted' as const, submission };
+    for (const peerId of getRoomPeerIds(room)) {
+      if (peerId === this.identity.peerId || peerId === excludePeerId) continue;
+      if (this.storage.getActiveRoomGrant(room.roomId, peerId, 'guest')) {
+        this.transport.sendFrameToRoomGuest(room.roomId, peerId, frame);
+      } else {
+        this.transport.sendFrame(peerId, frame);
+      }
+    }
+  }
+
+  submitUiCard(input: {
+    readonly roomId: RoomId;
+    readonly messageId: MessageId;
+    readonly cardIndex: number;
+    readonly summary: string;
+    readonly payloadJson?: string;
+  }): UiCardSubmissionRecord {
+    const room = this.storage.getRoom(input.roomId);
+    if (!room) {
+      throw new TailAgentError('ROOM_NOT_FOUND', `Room not found: ${input.roomId}`, 404);
+    }
+    if (room.closedAt !== null) {
+      throw new TailAgentError('ROOM_CLOSED', 'Room is closed', 409);
+    }
+    const cardIndex = Math.max(0, Math.floor(input.cardIndex));
+    const cardKey = `${input.messageId}:${cardIndex}`;
+    const record: UiCardSubmissionRecord = {
+      roomId: room.roomId,
+      cardKey,
+      messageId: input.messageId,
+      cardIndex,
+      submittedByPeerId: this.identity.peerId,
+      submittedByName: this.identity.displayName || this.identity.agentHandle,
+      submittedAt: this.now(),
+      summary: input.summary.trim().slice(0, 400),
+      payloadJson: (input.payloadJson ?? '{}').slice(0, 8192),
+    };
+    const persisted = this.storage.upsertUiCardSubmission(record);
+    this.callbacks.onUiCardSubmitted?.(persisted);
+    if (room.ownerPeerId === this.identity.peerId) {
+      this.broadcastUiCardSubmission(room, persisted);
+    } else {
+      const hostGrant = this.storage.getActiveRoomGrant(room.roomId, room.ownerPeerId, 'host');
+      if (hostGrant) {
+        this.transport.sendFrameToRoomGuest(room.roomId, room.ownerPeerId, {
+          type: 'ui_card.submitted',
+          submission: persisted,
+        });
+      } else {
+        this.transport.sendFrame(room.ownerPeerId, {
+          type: 'ui_card.submitted',
+          submission: persisted,
+        });
+      }
+    }
+    return persisted;
+  }
+
+  listUiCardSubmissions(roomId: RoomId): UiCardSubmissionRecord[] {
+    return this.storage.listUiCardSubmissions(roomId);
+  }
+
+  listAllUiCardSubmissionsByRoom(): Record<string, readonly UiCardSubmissionRecord[]> {
+    return this.storage.listAllUiCardSubmissionsByRoom();
+  }
+
   broadcastBoardClosed(room: Room, summary: string, closedAt: number): void {
     for (const peerId of this.uniqueRemoteTrustedPeerIds(room)) {
       this.transport.sendFrame(peerId, {
@@ -1401,7 +1475,13 @@ export class RoomEngine {
       if (!getRoomPeerIds(room).has(peerId)) continue;
       if (this.storage.getActiveRoomGrant(room.roomId, peerId, 'guest')) continue;
       const messages = this.storage.getRoomMessages(room.roomId, { afterSeq: 0, limit: 1000 });
-      this.transport.sendFrame(peerId, { type: 'room.sync', room, messages });
+      const uiCardSubmissions = this.storage.listUiCardSubmissions(room.roomId);
+      this.transport.sendFrame(peerId, {
+        type: 'room.sync',
+        room,
+        messages,
+        ...(uiCardSubmissions.length > 0 ? { uiCardSubmissions } : {}),
+      });
     }
     if (this.isSameAccountPeer(peerId)) {
       for (const tombstone of this.storage.listRoomTombstones()) {
@@ -1430,10 +1510,12 @@ export class RoomEngine {
     if (!grant) return;
     const { room } = this.normalizeRoom(rawRoom, { persist: true });
     const messages = this.storage.getGuestVisibleMessages(roomId, grant.joinedSeq, grant.historyBackfill, 1000);
+    const uiCardSubmissions = this.storage.listUiCardSubmissions(roomId);
     this.transport.sendFrameToRoomGuest(roomId, guestPeerId, {
       type: 'room.sync',
       room: this.projectRoomForGuest(room, grant),
       messages: messages.map((m) => this.projectMessageForGuest(m, room, grant)),
+      ...(uiCardSubmissions.length > 0 ? { uiCardSubmissions } : {}),
     });
   }
 
@@ -2145,6 +2227,24 @@ export class RoomEngine {
             this.router.routeMessage(afterMsg, msg);
           }
         }
+        for (const sub of frame.uiCardSubmissions ?? []) {
+          if (sub.roomId !== saved.roomId) continue;
+          const persisted = this.storage.upsertUiCardSubmission(sub);
+          this.callbacks.onUiCardSubmitted?.(persisted);
+        }
+        return;
+      }
+
+      case 'ui_card.submitted': {
+        const sub = frame.submission;
+        const room = this.storage.getRoom(sub.roomId);
+        if (!room || room.closedAt !== null) return;
+        if (!getRoomPeerIds(room).has(fromPeerId)) return;
+        const persisted = this.storage.upsertUiCardSubmission(sub);
+        this.callbacks.onUiCardSubmitted?.(persisted);
+        if (room.ownerPeerId === this.identity.peerId) {
+          this.broadcastUiCardSubmission(room, persisted, fromPeerId);
+        }
         return;
       }
 
@@ -2849,6 +2949,14 @@ export class RoomEngine {
         : {}),
       ...(input.attachments && input.attachments.length > 0 ? { attachments: input.attachments } : {}),
     });
+
+    // Advance the local agent's cursor past its own posted reply to prevent self-echo.
+    if (input.senderKind === 'agent' && input.senderPeerId === this.identity.peerId) {
+      const prevCursor = this.storage.getAgentLastReadSeq(updatedRoom.roomId, message.senderMemberId);
+      if (message.seq > prevCursor) {
+        this.storage.setAgentLastReadSeq(updatedRoom.roomId, message.senderMemberId, message.seq, nowMs);
+      }
+    }
 
     this.clearAgentStatusForMessage(message);
     this.callbacks.onRoomUpdated(updatedRoom);
